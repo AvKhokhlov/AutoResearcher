@@ -1,0 +1,708 @@
+import json
+import uuid
+
+from . import artifacts
+from . import profiles as profiles_api
+from .db import (
+    Store,
+    canonical_json,
+    content_hash,
+    deep_merge,
+    now,
+    safe_metric_key,
+    validate_id,
+)
+
+RESEARCH_FIELDS = {
+    "name",
+    "description",
+    "theme",
+    "status",
+    "hypothesis",
+    "motivation",
+    "observations",
+    "conclusion",
+    "limitations",
+    "next_steps",
+}
+RUN_STATUSES = {"pending", "running", "completed", "failed", "interrupted"}
+ASSESSMENTS = {"unverified", "valid", "disputed", "invalid"}
+
+
+def _uid(store: Store, item_id: str) -> str:
+    return f"{store.settings.project}:{item_id}"
+
+
+def _experiment_uid(store: Store, experiment_id: str) -> str:
+    return _uid(store, experiment_id)
+
+
+def _run_uid(store: Store, run_id: str) -> str:
+    return _uid(store, run_id)
+
+
+def _decode_json_props(props: dict, mapping: dict[str, str]) -> dict:
+    result = dict(props)
+    for key, target in mapping.items():
+        if key in result and isinstance(result[key], str):
+            try:
+                result[target] = json.loads(result[key])
+            except json.JSONDecodeError:
+                result[target] = result[key]
+            result.pop(key, None)
+    return result
+
+
+def _decode_experiment(props: dict) -> dict:
+    return _decode_json_props(
+        props,
+        {
+            "config_json": "config",
+            "overrides_json": "overrides",
+            "model_card_json": "model_card",
+            "profiles_json": "profiles",
+        },
+    )
+
+
+def _decode_run(props: dict) -> dict:
+    return _decode_json_props(
+        props,
+        {
+            "command_json": "command",
+            "hardware_json": "hardware",
+            "metadata_json": "metadata",
+            "assessment_history_json": "assessment_history",
+        },
+    )
+
+
+def _decode_result(props: dict) -> dict:
+    decoded = _decode_json_props(props, {"metrics_json": "metrics"})
+    return decoded
+
+
+def _experiment_summary(props: dict) -> dict:
+    keys = [
+        "id",
+        "name",
+        "description",
+        "theme",
+        "status",
+        "hypothesis",
+        "model_name",
+        "model_type",
+        "quantization",
+        "algorithm",
+        "config_hash",
+        "created_at",
+        "updated_at",
+    ]
+    return {key: props.get(key) for key in keys if props.get(key) not in (None, "", [])}
+
+
+def _require_experiment(store: Store, experiment_id: str) -> dict:
+    rows = store.read(
+        "MATCH (e:Experiment {uid: $uid}) RETURN properties(e) AS e LIMIT 1",
+        uid=_experiment_uid(store, experiment_id),
+    )
+    if not rows:
+        raise KeyError(f"Experiment not found: {experiment_id}")
+    return rows[0]["e"]
+
+
+def _require_run(store: Store, run_id: str) -> dict:
+    rows = store.read(
+        "MATCH (r:Run {uid: $uid}) RETURN properties(r) AS r LIMIT 1",
+        uid=_run_uid(store, run_id),
+    )
+    if not rows:
+        raise KeyError(f"Run not found: {run_id}")
+    return rows[0]["r"]
+
+
+def _override_has_path(overrides: dict, path: list[str]) -> bool:
+    current = overrides
+    for key in path:
+        if not isinstance(current, dict) or key not in current:
+            return False
+        current = current[key]
+    return True
+
+
+def _merge_sources(sources: list[dict], overrides: dict) -> tuple[dict, list[str]]:
+    merged: dict = {}
+    conflicts: list[str] = []
+
+    def merge(dst: dict, src: dict, path: list[str]) -> None:
+        for key, value in src.items():
+            next_path = path + [key]
+            if key not in dst:
+                dst[key] = json.loads(json.dumps(value, default=str))
+            elif isinstance(dst[key], dict) and isinstance(value, dict):
+                merge(dst[key], value, next_path)
+            elif dst[key] != value:
+                if not _override_has_path(overrides, next_path):
+                    conflicts.append(".".join(next_path))
+
+    for source in sources:
+        merge(merged, source, [])
+    return merged, sorted(set(conflicts))
+
+
+def create_experiment(
+    store: Store,
+    experiment_id: str,
+    name: str = "",
+    description: str = "",
+    theme: str = "",
+    status: str = "planned",
+    hypothesis: str = "",
+    motivation: str = "",
+    parents: list[str] | None = None,
+    profiles: list[str] | None = None,
+    overrides: dict | None = None,
+    observations: str = "",
+    conclusion: str = "",
+    limitations: str = "",
+    next_steps: str = "",
+) -> dict:
+    validate_id(experiment_id, "experiment id")
+    uid = _experiment_uid(store, experiment_id)
+    if store.read(
+        "MATCH (e:Experiment {uid: $uid}) RETURN e.uid LIMIT 1", uid=uid
+    ):
+        raise ValueError(f"Experiment already exists: {experiment_id}")
+    parents = list(parents or [])
+    profiles = list(profiles or [])
+    overrides = overrides or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("overrides must be a mapping")
+
+    profile_docs = []
+    for profile_id in profiles:
+        profile = profiles_api.get_profile(store, profile_id)
+        profile_docs.append(profile)
+    profile_configs = [p["config"] for p in profile_docs]
+
+    parent_rows = []
+    for parent_id in parents:
+        parent_rows.append(_require_experiment(store, parent_id))
+    parent_configs = [json.loads(row["config_json"]) for row in parent_rows]
+
+    profile_merged, profile_conflicts = _merge_sources(profile_configs, overrides)
+    parent_merged, parent_conflicts = _merge_sources(parent_configs, overrides)
+    conflicts = sorted(set(profile_conflicts + parent_conflicts))
+    if conflicts:
+        raise ValueError(
+            "Inheritance conflict at: "
+            + ", ".join(conflicts)
+            + ". Provide explicit overrides for these keys."
+        )
+    resolved = deep_merge(deep_merge(profile_merged, parent_merged), overrides)
+    config_hash = content_hash(resolved)
+
+    model = resolved.get("model") if isinstance(resolved.get("model"), dict) else {}
+    quantization = model.get("quantization")
+    if isinstance(quantization, (dict, list)):
+        quantization = canonical_json(quantization)
+    algorithm_block = (
+        resolved.get("algorithm") if isinstance(resolved.get("algorithm"), dict) else {}
+    )
+    materialized = {
+        "model_name": model.get("name") or model.get("model_name"),
+        "model_type": model.get("architecture") or model.get("type"),
+        "quantization": quantization,
+        "algorithm": algorithm_block.get("name"),
+    }
+    profile_refs = [
+        {
+            "id": p["id"],
+            "type": p["type"],
+            "version": p["version"],
+            "content_hash": p["content_hash"],
+            "uid": f"{store.settings.project}:profile:{p['id']}:{p['version']}",
+        }
+        for p in profile_docs
+    ]
+    created = now()
+    store.write(
+        """
+        CREATE (e:Experiment {
+            uid: $uid, project: $project, id: $id, name: $name,
+            description: $description, theme: $theme, status: $status,
+            hypothesis: $hypothesis, motivation: $motivation,
+            observations: $observations, conclusion: $conclusion,
+            limitations: $limitations, next_steps: $next_steps,
+            config_json: $config_json, config_hash: $config_hash,
+            overrides_json: $overrides_json, model_card_json: $model_card_json,
+            profiles_json: $profiles_json,
+            model_name: $model_name, model_type: $model_type,
+            quantization: $quantization, algorithm: $algorithm,
+            created_at: $now, updated_at: $now
+        })
+        """,
+        uid=uid,
+        project=store.settings.project,
+        id=experiment_id,
+        name=name,
+        description=description,
+        theme=theme,
+        status=status,
+        hypothesis=hypothesis,
+        motivation=motivation,
+        observations=observations,
+        conclusion=conclusion,
+        limitations=limitations,
+        next_steps=next_steps,
+        config_json=canonical_json(resolved),
+        config_hash=config_hash,
+        overrides_json=canonical_json(overrides),
+        model_card_json=canonical_json(model),
+        profiles_json=canonical_json(profile_refs),
+        **{k: v for k, v in materialized.items()},
+        now=created,
+    )
+    if parents:
+        store.write(
+            """
+            UNWIND $parent_ids AS parent_id
+            MATCH (e:Experiment {uid: $uid})
+            MATCH (p:Experiment {project: $project, id: parent_id})
+            MERGE (e)-[:DERIVED_FROM]->(p)
+            """,
+            parent_ids=parents,
+            uid=uid,
+            project=store.settings.project,
+        )
+    if profile_refs:
+        store.write(
+            """
+            UNWIND $uids AS profile_uid
+            MATCH (e:Experiment {uid: $uid})
+            MATCH (p:Profile {uid: profile_uid})
+            MERGE (e)-[:BASED_ON]->(p)
+            """,
+            uids=[p["uid"] for p in profile_refs],
+            uid=uid,
+        )
+    artifacts.ingest_bytes(
+        store,
+        canonical_json(resolved).encode("utf-8"),
+        fmt="json",
+        owner_id=experiment_id,
+        role="config",
+        logical_path="config.json",
+    )
+    return get_experiment(store, experiment_id)
+
+
+def get_experiment(store: Store, experiment_id: str) -> dict:
+    props = _require_experiment(store, experiment_id)
+    uid = _experiment_uid(store, experiment_id)
+    result = _decode_experiment(props)
+    result["parents"] = [
+        row["id"]
+        for row in store.read(
+            """
+            MATCH (e:Experiment {uid: $uid})-[:DERIVED_FROM]->(p:Experiment)
+            RETURN p.id AS id ORDER BY p.id
+            """,
+            uid=uid,
+        )
+    ]
+    result["children"] = [
+        row["id"]
+        for row in store.read(
+            """
+            MATCH (c:Experiment)-[:DERIVED_FROM]->(e:Experiment {uid: $uid})
+            RETURN c.id AS id ORDER BY c.id
+            """,
+            uid=uid,
+        )
+    ]
+    return result
+
+
+def update_experiment(store: Store, experiment_id: str, fields: dict) -> dict:
+    _require_experiment(store, experiment_id)
+    clean = {k: v for k, v in fields.items() if v is not None}
+    unknown = sorted(set(clean) - RESEARCH_FIELDS)
+    if unknown:
+        raise ValueError(f"Unsupported research fields: {unknown}")
+    if clean:
+        store.write(
+            "MATCH (e:Experiment {uid: $uid}) SET e += $props, e.updated_at = $now",
+            uid=_experiment_uid(store, experiment_id),
+            props=clean,
+            now=now(),
+        )
+    return get_experiment(store, experiment_id)
+
+
+def search_experiments(
+    store: Store,
+    filters: dict | None = None,
+    q: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    filters = filters or {}
+    params: dict = {
+        "project": store.settings.project,
+        "limit": max(1, min(int(limit), 500)),
+    }
+    clauses = ["e.project = $project"]
+    allowed = {"status", "theme", "model_name", "model_type", "quantization", "algorithm"}
+    for key in allowed:
+        value = filters.get(key)
+        if value is not None:
+            clauses.append(f"e.{key} = ${key}")
+            params[key] = value
+    if q:
+        clauses.append(
+            "(toLower(coalesce(e.id,'') + ' ' + coalesce(e.name,'') + ' ' + "
+            "coalesce(e.description,'') + ' ' + coalesce(e.hypothesis,'')) CONTAINS toLower($q))"
+        )
+        params["q"] = q
+    rows = store.read(
+        "MATCH (e:Experiment) WHERE "
+        + " AND ".join(clauses)
+        + " RETURN properties(e) AS e ORDER BY e.updated_at DESC LIMIT $limit",
+        **params,
+    )
+    return [_decode_experiment(row["e"]) for row in rows]
+
+
+def get_lineage(store: Store, experiment_id: str, depth: int = 5) -> dict:
+    _require_experiment(store, experiment_id)
+    depth = max(1, min(int(depth), 10))
+    uid = _experiment_uid(store, experiment_id)
+    project = store.settings.project
+    ancestors = [
+        _experiment_summary(row["e"])
+        for row in store.read(
+            f"""
+            MATCH (e:Experiment {{uid: $uid}})
+                  -[:DERIVED_FROM*1..{depth}]->(a:Experiment {{project: $project}})
+            RETURN DISTINCT properties(a) AS e ORDER BY e.id
+            """,
+            uid=uid,
+            project=project,
+        )
+    ]
+    descendants = [
+        _experiment_summary(row["e"])
+        for row in store.read(
+            f"""
+            MATCH (e:Experiment {{uid: $uid}})
+                  <-[:DERIVED_FROM*1..{depth}]-(d:Experiment {{project: $project}})
+            RETURN DISTINCT properties(d) AS e ORDER BY e.id
+            """,
+            uid=uid,
+            project=project,
+        )
+    ]
+    all_ids = {experiment_id} | {x["id"] for x in ancestors} | {x["id"] for x in descendants}
+    edges = [
+        {"child": row["child"], "parent": row["parent"]}
+        for row in store.read(
+            """
+            MATCH (c:Experiment {project: $project})
+                  -[:DERIVED_FROM]->(p:Experiment {project: $project})
+            RETURN c.id AS child, p.id AS parent
+            """,
+            project=project,
+        )
+        if row["child"] in all_ids and row["parent"] in all_ids
+    ]
+    return {
+        "id": experiment_id,
+        "ancestors": ancestors,
+        "descendants": descendants,
+        "edges": edges,
+    }
+
+
+def get_subtree(store: Store, root_id: str, depth: int = 10) -> list[dict]:
+    _require_experiment(store, root_id)
+    depth = max(1, min(int(depth), 20))
+    rows = store.read(
+        f"""
+        MATCH (root:Experiment {{uid: $uid}})
+              <-[:DERIVED_FROM*0..{depth}]-(d:Experiment {{project: $project}})
+        RETURN DISTINCT properties(d) AS e ORDER BY e.id
+        """,
+        uid=_experiment_uid(store, root_id),
+        project=store.settings.project,
+    )
+    return [_experiment_summary(row["e"]) for row in rows]
+
+
+def get_config_diff(store: Store, id_a: str, id_b: str) -> list[dict]:
+    a = json.loads(_require_experiment(store, id_a)["config_json"])
+    b = json.loads(_require_experiment(store, id_b)["config_json"])
+    changes: list[dict] = []
+
+    def walk(left, right, path: str) -> None:
+        if isinstance(left, dict) and isinstance(right, dict):
+            for key in sorted(set(left) | set(right)):
+                child_path = f"{path}.{key}" if path else key
+                if key not in left:
+                    changes.append({"path": child_path, "change": "added", "b": right[key]})
+                elif key not in right:
+                    changes.append({"path": child_path, "change": "removed", "a": left[key]})
+                else:
+                    walk(left[key], right[key], child_path)
+        elif left != right:
+            changes.append({"path": path, "change": "changed", "a": left, "b": right})
+
+    walk(a, b, "")
+    return changes
+
+
+def create_run(
+    store: Store,
+    experiment_id: str,
+    command: list | str | None = None,
+    seed: int | str | None = None,
+    status: str = "running",
+    git_commit: str | None = None,
+    hardware: dict | None = None,
+    metadata: dict | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    exit_code: int | None = None,
+    run_id: str | None = None,
+) -> dict:
+    if status not in RUN_STATUSES:
+        raise ValueError(f"status must be one of {sorted(RUN_STATUSES)}")
+    _require_experiment(store, experiment_id)
+    run_id = validate_id(run_id, "run id") if run_id else "run_" + uuid.uuid4().hex[:8]
+    uid = _run_uid(store, run_id)
+    if store.read("MATCH (r:Run {uid: $uid}) RETURN r.uid LIMIT 1", uid=uid):
+        raise ValueError(f"Run already exists: {run_id}")
+    started = started_at or now()
+    store.write(
+        """
+        CREATE (r:Run {
+            uid: $uid, project: $project, id: $id, experiment_id: $experiment_id,
+            command_json: $command_json, seed: $seed, status: $status,
+            assessment: 'unverified', assessment_history_json: '[]',
+            git_commit: $git_commit, hardware_json: $hardware_json,
+            metadata_json: $metadata_json, started_at: $started_at,
+            finished_at: $finished_at, exit_code: $exit_code,
+            created_at: $now, updated_at: $now
+        })
+        """,
+        uid=uid,
+        project=store.settings.project,
+        id=run_id,
+        experiment_id=experiment_id,
+        command_json=canonical_json(command or []),
+        seed=seed,
+        status=status,
+        git_commit=git_commit,
+        hardware_json=canonical_json(hardware or {}),
+        metadata_json=canonical_json(metadata or {}),
+        started_at=started,
+        finished_at=finished_at,
+        exit_code=exit_code,
+        now=now(),
+    )
+    store.write(
+        """
+        MATCH (e:Experiment {uid: $experiment_uid})
+        MATCH (r:Run {uid: $run_uid})
+        MERGE (e)-[:HAS_RUN]->(r)
+        """,
+        experiment_uid=_experiment_uid(store, experiment_id),
+        run_uid=uid,
+    )
+    return get_run(store, run_id)
+
+
+def update_run(
+    store: Store,
+    run_id: str,
+    status: str | None = None,
+    exit_code: int | None = None,
+    finished_at: str | None = None,
+    started_at: str | None = None,
+    git_commit: str | None = None,
+    hardware: dict | None = None,
+    metadata: dict | None = None,
+    command: list | str | None = None,
+) -> dict:
+    _require_run(store, run_id)
+    if status is not None and status not in RUN_STATUSES:
+        raise ValueError(f"status must be one of {sorted(RUN_STATUSES)}")
+    props: dict = {}
+    if status is not None:
+        props["status"] = status
+    if exit_code is not None:
+        props["exit_code"] = exit_code
+    if finished_at is not None:
+        props["finished_at"] = finished_at
+    elif status in {"completed", "failed", "interrupted"}:
+        props["finished_at"] = now()
+    if started_at is not None:
+        props["started_at"] = started_at
+    if git_commit is not None:
+        props["git_commit"] = git_commit
+    if hardware is not None:
+        props["hardware_json"] = canonical_json(hardware)
+    if metadata is not None:
+        props["metadata_json"] = canonical_json(metadata)
+    if command is not None:
+        props["command_json"] = canonical_json(command)
+    if props:
+        store.write(
+            "MATCH (r:Run {uid: $uid}) SET r += $props, r.updated_at = $now",
+            uid=_run_uid(store, run_id),
+            props=props,
+            now=now(),
+        )
+    return get_run(store, run_id)
+
+
+def update_assessment(
+    store: Store, run_id: str, assessment: str, reason: str | None = None
+) -> dict:
+    if assessment not in ASSESSMENTS:
+        raise ValueError(f"assessment must be one of {sorted(ASSESSMENTS)}")
+    current = _require_run(store, run_id)
+    previous = current.get("assessment", "unverified")
+    try:
+        history = json.loads(current.get("assessment_history_json") or "[]")
+    except json.JSONDecodeError:
+        history = []
+    if previous != assessment or reason:
+        history.append(
+            {
+                "timestamp": now(),
+                "previous": previous,
+                "current": assessment,
+                "reason": reason,
+            }
+        )
+    store.write(
+        """
+        MATCH (r:Run {uid: $uid})
+        SET r.assessment = $assessment,
+            r.assessment_history_json = $history,
+            r.updated_at = $now
+        """,
+        uid=_run_uid(store, run_id),
+        assessment=assessment,
+        history=canonical_json(history),
+        now=now(),
+    )
+    return get_run(store, run_id)
+
+
+def get_run(store: Store, run_id: str) -> dict:
+    props = _require_run(store, run_id)
+    result = _decode_run(props)
+    rows = store.read(
+        """
+        MATCH (r:Run {uid: $uid})-[:HAS_RESULT]->(s:Result)
+        RETURN properties(s) AS s ORDER BY s.created_at
+        """,
+        uid=_run_uid(store, run_id),
+    )
+    result["results"] = [_decode_result(row["s"]) for row in rows]
+    result["artifacts"] = artifacts.list_artifacts(store, run_id)
+    return result
+
+
+def list_runs(store: Store, experiment_id: str) -> list[dict]:
+    _require_experiment(store, experiment_id)
+    rows = store.read(
+        """
+        MATCH (e:Experiment {uid: $uid})-[:HAS_RUN]->(r:Run)
+        RETURN properties(r) AS r ORDER BY r.created_at
+        """,
+        uid=_experiment_uid(store, experiment_id),
+    )
+    return [_decode_run(row["r"]) for row in rows]
+
+
+def add_result(
+    store: Store,
+    run_id: str,
+    metrics: dict,
+    dataset: str | None = None,
+    split: str | None = None,
+    game: str | None = None,
+) -> dict:
+    if not isinstance(metrics, dict) or not metrics:
+        raise ValueError("metrics must be a non-empty mapping")
+    _require_run(store, run_id)
+    result_id = "res_" + uuid.uuid4().hex[:8]
+    metric_props = {}
+    for key, value in metrics.items():
+        if isinstance(value, (bool, int, float, str)):
+            metric_props[safe_metric_key(key)] = value
+    uid = _uid(store, result_id)
+    store.write(
+        """
+        MATCH (r:Run {uid: $run_uid})
+        CREATE (s:Result {
+            uid: $uid, project: $project, id: $id, run_id: $run_id,
+            dataset: $dataset, split: $split, game: $game,
+            metrics_json: $metrics_json, created_at: $now
+        })
+        SET s += $metric_props
+        CREATE (r)-[:HAS_RESULT]->(s)
+        """,
+        run_uid=_run_uid(store, run_id),
+        uid=uid,
+        project=store.settings.project,
+        id=result_id,
+        run_id=run_id,
+        dataset=dataset,
+        split=split,
+        game=game,
+        metrics_json=canonical_json(metrics),
+        metric_props=metric_props,
+        now=now(),
+    )
+    rows = store.read(
+        "MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid
+    )
+    return _decode_result(rows[0]["s"])
+
+
+def get_results(
+    store: Store, experiment_id: str, include_descendants: bool = False
+) -> list[dict]:
+    _require_experiment(store, experiment_id)
+    uid = _experiment_uid(store, experiment_id)
+    project = store.settings.project
+    if include_descendants:
+        match = (
+            "MATCH (root:Experiment {uid: $uid})<-[:DERIVED_FROM*0..20]-"
+            "(e:Experiment {project: $project})"
+        )
+    else:
+        match = "MATCH (e:Experiment {uid: $uid})"
+    rows = store.read(
+        match
+        + """
+        MATCH (e)-[:HAS_RUN]->(r:Run)-[:HAS_RESULT]->(s:Result)
+        RETURN e.id AS experiment_id, r.id AS run_id, r.status AS run_status,
+               r.assessment AS assessment, properties(s) AS s
+        ORDER BY e.id, r.created_at, s.created_at
+        """,
+        uid=uid,
+        project=project,
+    )
+    result = []
+    for row in rows:
+        item = _decode_result(row["s"])
+        item["experiment_id"] = row["experiment_id"]
+        item["run_id"] = row["run_id"]
+        item["run_status"] = row["run_status"]
+        item["assessment"] = row["assessment"]
+        result.append(item)
+    return result

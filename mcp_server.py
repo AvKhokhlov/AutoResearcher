@@ -1,0 +1,377 @@
+from functools import lru_cache
+
+from mcp.server.mcpserver import MCPServer
+
+from . import artifacts, memory, profiles, service, stats
+from .config import Settings, load_settings
+from .db import Store
+
+mcp = MCPServer(
+    "autoresearch",
+    instructions=(
+        "Local research experiment graph. Use memory tools to read/update research state, "
+        "graph tools to create and inspect experiments/runs/results, artifact tools to "
+        "freeze code/logs/configs, and statistics tools before/after experiments."
+    ),
+)
+
+
+@lru_cache(maxsize=1)
+def _ctx() -> tuple[Settings, Store]:
+    settings = load_settings()
+    settings.ensure_dirs()
+    store = Store(settings)
+    store.init_schema()
+    return settings, store
+
+
+def _store() -> Store:
+    return _ctx()[1]
+
+
+@mcp.tool()
+def list_profiles() -> dict:
+    """List latest versions of YAML profiles loaded for this project."""
+    return {"items": profiles.list_profiles(_store())}
+
+
+@mcp.tool()
+def load_profiles() -> dict:
+    """Validate and load all YAML profiles from the external project workspace."""
+    return {"items": profiles.load_profiles(_store())}
+
+
+@mcp.tool()
+def get_profile(profile_id: str, version: str | None = None) -> dict:
+    """Get a profile by id (latest version unless version is given)."""
+    return profiles.get_profile(_store(), profile_id, version)
+
+
+@mcp.tool()
+def create_experiment(
+    experiment_id: str,
+    name: str = "",
+    description: str = "",
+    theme: str = "",
+    status: str = "planned",
+    hypothesis: str = "",
+    motivation: str = "",
+    parents: list[str] | None = None,
+    profiles: list[str] | None = None,
+    overrides: dict | None = None,
+    observations: str = "",
+    conclusion: str = "",
+    limitations: str = "",
+    next_steps: str = "",
+) -> dict:
+    """Create an experiment, inheriting resolved config from parents/profiles plus overrides."""
+    return service.create_experiment(
+        _store(),
+        experiment_id=experiment_id,
+        name=name,
+        description=description,
+        theme=theme,
+        status=status,
+        hypothesis=hypothesis,
+        motivation=motivation,
+        parents=parents,
+        profiles=profiles,
+        overrides=overrides,
+        observations=observations,
+        conclusion=conclusion,
+        limitations=limitations,
+        next_steps=next_steps,
+    )
+
+
+@mcp.tool()
+def get_experiment(experiment_id: str) -> dict:
+    """Get experiment metadata, resolved config, parents and children."""
+    return service.get_experiment(_store(), experiment_id)
+
+
+@mcp.tool()
+def update_experiment(
+    experiment_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    theme: str | None = None,
+    status: str | None = None,
+    hypothesis: str | None = None,
+    motivation: str | None = None,
+    observations: str | None = None,
+    conclusion: str | None = None,
+    limitations: str | None = None,
+    next_steps: str | None = None,
+) -> dict:
+    """Update editable research metadata of an experiment."""
+    fields = {
+        "name": name,
+        "description": description,
+        "theme": theme,
+        "status": status,
+        "hypothesis": hypothesis,
+        "motivation": motivation,
+        "observations": observations,
+        "conclusion": conclusion,
+        "limitations": limitations,
+        "next_steps": next_steps,
+    }
+    return service.update_experiment(
+        _store(), experiment_id, {k: v for k, v in fields.items() if v is not None}
+    )
+
+
+@mcp.tool()
+def search_experiments(
+    filters: dict | None = None, q: str | None = None, limit: int = 50
+) -> dict:
+    """Search experiments by filters (status, theme, model_name, model_type,
+    quantization, algorithm) or text."""
+    return {"items": service.search_experiments(_store(), filters=filters, q=q, limit=limit)}
+
+
+@mcp.tool()
+def get_lineage(experiment_id: str, depth: int = 5) -> dict:
+    """Get ancestors, descendants and lineage edges for an experiment."""
+    return service.get_lineage(_store(), experiment_id, depth)
+
+
+@mcp.tool()
+def get_subtree(root_id: str, depth: int = 10) -> dict:
+    """Get summaries of an experiment and all its descendants."""
+    return {"items": service.get_subtree(_store(), root_id, depth)}
+
+
+@mcp.tool()
+def get_config_diff(id_a: str, id_b: str) -> dict:
+    """Return resolved configuration differences between two experiments."""
+    return {"items": service.get_config_diff(_store(), id_a, id_b)}
+
+
+@mcp.tool()
+def create_run(
+    experiment_id: str,
+    command: list | str | None = None,
+    seed: int | str | None = None,
+    status: str = "running",
+    git_commit: str | None = None,
+    hardware: dict | None = None,
+    metadata: dict | None = None,
+    finished_at: str | None = None,
+    exit_code: int | None = None,
+) -> dict:
+    """Register a run (execution) for an experiment before or after executing externally."""
+    return service.create_run(
+        _store(),
+        experiment_id,
+        command=command,
+        seed=seed,
+        status=status,
+        git_commit=git_commit,
+        hardware=hardware,
+        metadata=metadata,
+        finished_at=finished_at,
+        exit_code=exit_code,
+    )
+
+
+@mcp.tool()
+def update_run(
+    run_id: str,
+    status: str | None = None,
+    exit_code: int | None = None,
+    finished_at: str | None = None,
+    git_commit: str | None = None,
+    hardware: dict | None = None,
+    metadata: dict | None = None,
+    command: list | str | None = None,
+) -> dict:
+    """Update execution data of a run (status, exit_code, environment, etc.)."""
+    return service.update_run(
+        _store(),
+        run_id,
+        status=status,
+        exit_code=exit_code,
+        finished_at=finished_at,
+        git_commit=git_commit,
+        hardware=hardware,
+        metadata=metadata,
+        command=command,
+    )
+
+
+@mcp.tool()
+def update_assessment(run_id: str, assessment: str, reason: str | None = None) -> dict:
+    """Set run validity assessment: unverified, valid, disputed or invalid (history kept)."""
+    return service.update_assessment(_store(), run_id, assessment, reason)
+
+
+@mcp.tool()
+def get_run(run_id: str) -> dict:
+    """Get a run with its results and artifacts."""
+    return service.get_run(_store(), run_id)
+
+
+@mcp.tool()
+def list_runs(experiment_id: str) -> dict:
+    """List runs registered for an experiment."""
+    return {"items": service.list_runs(_store(), experiment_id)}
+
+
+@mcp.tool()
+def add_result(
+    run_id: str,
+    metrics: dict,
+    dataset: str | None = None,
+    split: str | None = None,
+    game: str | None = None,
+) -> dict:
+    """Attach one immutable result (metrics) to a run."""
+    return service.add_result(
+        _store(), run_id, metrics, dataset=dataset, split=split, game=game
+    )
+
+
+@mcp.tool()
+def get_results(experiment_id: str, include_descendants: bool = False) -> dict:
+    """Get results for an experiment (optionally including its subtree)."""
+    return {"items": service.get_results(_store(), experiment_id, include_descendants)}
+
+
+@mcp.tool()
+def attach_artifact(
+    owner_id: str,
+    path: str,
+    role: str = "file",
+    logical_path: str | None = None,
+) -> dict:
+    """Copy a file (log, parquet, config, output) into content-addressed storage
+    and link it to an experiment or run."""
+    return artifacts.attach_artifact(_store(), owner_id, path, role, logical_path)
+
+
+@mcp.tool()
+def snapshot_code(
+    owner_id: str, path: str, exclude: list[str] | None = None
+) -> dict:
+    """Freeze a code directory as a tar.gz artifact linked to an experiment or run."""
+    return artifacts.snapshot_code(_store(), owner_id, path, exclude)
+
+
+@mcp.tool()
+def get_artifact_info(sha256: str) -> dict:
+    """Get artifact metadata, storage path and owning experiments/runs."""
+    return artifacts.get_artifact_info(_store(), sha256)
+
+
+@mcp.tool()
+def list_artifacts(owner_id: str) -> dict:
+    """List artifacts linked to an experiment or run."""
+    return {"items": artifacts.list_artifacts(_store(), owner_id)}
+
+
+@mcp.tool()
+def query_parquet(sha256: str, sql: str, limit: int = 100) -> dict:
+    """Run a read-only SELECT/WITH query on a parquet artifact; table is exposed as 'data'."""
+    return artifacts.query_parquet(_store(), sha256, sql, limit)
+
+
+@mcp.tool()
+def list_metrics() -> dict:
+    """List metric names present in stored results."""
+    return {"items": stats.list_metrics(_store())}
+
+
+@mcp.tool()
+def leaderboard(
+    root_id: str | None = None,
+    metric: str = "score",
+    include_invalid: bool = False,
+    filters: dict | None = None,
+    limit: int = 100,
+) -> dict:
+    """Aggregate a metric per experiment (root subtree or whole project), sorted descending."""
+    return {
+        "items": stats.leaderboard(
+            _store(),
+            root_id=root_id,
+            metric=metric,
+            include_invalid=include_invalid,
+            filters=filters,
+            limit=limit,
+        )
+    }
+
+
+@mcp.tool()
+def compare_experiments(
+    experiment_ids: list[str],
+    metrics: list[str],
+    include_invalid: bool = False,
+) -> dict:
+    """Compare direct results of several experiments for selected metrics."""
+    return stats.compare_experiments(
+        _store(), experiment_ids, metrics, include_invalid=include_invalid
+    )
+
+
+@mcp.tool()
+def generate_report(root_id: str) -> dict:
+    """Generate and save a markdown report for an experiment subtree."""
+    return stats.generate_report(_store(), root_id)
+
+
+@mcp.tool()
+def get_research_context(experiment_id: str | None = None, max_chars: int = 15000) -> str:
+    """Read working memory, relevant experiment notes and open tasks."""
+    return memory.get_research_context(_ctx()[0], experiment_id, max_chars)
+
+
+@mcp.tool()
+def list_memory() -> dict:
+    """List markdown/text memory files in the external workspace."""
+    return {"items": memory.list_memory(_ctx()[0])}
+
+
+@mcp.tool()
+def read_memory(path: str = "RESEARCH_STATE.md") -> str:
+    """Read a memory file (e.g. RESEARCH_STATE.md, experiments/<id>.md, knowledge/*.md)."""
+    return memory.read_memory(_ctx()[0], path)
+
+
+@mcp.tool()
+def write_memory(path: str, content: str) -> str:
+    """Write a memory file (overwrites it)."""
+    return memory.write_memory(_ctx()[0], path, content)
+
+
+@mcp.tool()
+def add_task(title: str, details: str = "", experiment_id: str | None = None) -> dict:
+    """Add a task to the project's task list."""
+    return memory.add_task(_ctx()[0], title, details, experiment_id)
+
+
+@mcp.tool()
+def list_tasks(status: str | None = None) -> dict:
+    """List tasks, optionally filtered by status (todo, in_progress, done, cancelled)."""
+    return {"items": memory.list_tasks(_ctx()[0], status)}
+
+
+@mcp.tool()
+def update_task(
+    task_id: str,
+    status: str | None = None,
+    title: str | None = None,
+    details: str | None = None,
+) -> dict:
+    """Update task status/title/details."""
+    return memory.update_task(_ctx()[0], task_id, status=status, title=title, details=details)
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

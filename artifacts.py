@@ -1,0 +1,333 @@
+import fnmatch
+import hashlib
+import mimetypes
+import os
+import shutil
+import tarfile
+import tempfile
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from .db import Store, now
+
+DEFAULT_EXCLUDES = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+}
+
+
+def _artifact_uid(project: str, sha256: str) -> str:
+    return f"{project}:artifact:{sha256}"
+
+
+def _artifact_path(store: Store, sha256: str) -> Path:
+    return store.settings.store_dir / sha256[:2] / sha256
+
+
+def _format_for(path: Path, fmt: str | None = None) -> str:
+    if fmt:
+        return fmt
+    if path.name.endswith(".tar.gz"):
+        return "tar.gz"
+    return path.suffix.lstrip(".").lower() or "bin"
+
+
+def _copy_atomic(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        return
+    tmp = dest.with_name(f"{dest.name}.tmp-{os.getpid()}")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _write_bytes_atomic(data: bytes, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        return
+    tmp = dest.with_name(f"{dest.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _register(
+    store: Store,
+    sha256: str,
+    size_bytes: int,
+    fmt: str,
+    original_path: str | None = None,
+) -> dict:
+    settings = store.settings
+    uid = _artifact_uid(settings.project, sha256)
+    uri = f"store/{sha256[:2]}/{sha256}"
+    rows = store.write(
+        """
+        MERGE (a:Artifact {uid: $uid})
+        SET a.project = $project, a.sha256 = $sha256, a.size_bytes = $size,
+            a.format = $format, a.uri = $uri,
+            a.original_path = coalesce(a.original_path, $original_path),
+            a.created_at = coalesce(a.created_at, $now)
+        RETURN properties(a) AS a
+        """,
+        uid=uid,
+        project=settings.project,
+        sha256=sha256,
+        size=size_bytes,
+        format=fmt,
+        uri=uri,
+        original_path=original_path,
+        now=now(),
+    )
+    return _artifact_dict(rows[0]["a"], store)
+
+
+def _artifact_dict(props: dict, store: Store) -> dict:
+    result = dict(props)
+    if result.get("uri"):
+        result["abs_path"] = str(store.settings.root / result["uri"])
+    return result
+
+
+def _find_owner(store: Store, owner_id: str) -> tuple[str, str]:
+    settings = store.settings
+    for label in ("Experiment", "Run"):
+        rows = store.read(
+            f"MATCH (o:{label} {{project: $project, id: $id}}) RETURN o.uid AS uid LIMIT 1",
+            project=settings.project,
+            id=owner_id,
+        )
+        if rows:
+            return label, rows[0]["uid"]
+    raise KeyError(f"Experiment or Run not found: {owner_id}")
+
+
+def _link_owner(
+    store: Store, owner_id: str, sha256: str, role: str, logical_path: str | None = None
+) -> None:
+    settings = store.settings
+    label, owner_uid = _find_owner(store, owner_id)
+    artifact_uid = _artifact_uid(settings.project, sha256)
+    store.write(
+        f"""
+        MATCH (o:{label} {{uid: $owner_uid}})
+        MATCH (a:Artifact {{uid: $artifact_uid}})
+        MERGE (o)-[r:HAS_ARTIFACT]->(a)
+        SET r.role = $role, r.logical_path = coalesce($logical_path, a.sha256)
+        """,
+        owner_uid=owner_uid,
+        artifact_uid=artifact_uid,
+        role=role,
+        logical_path=logical_path,
+    )
+
+
+def ingest_bytes(
+    store: Store,
+    data: bytes,
+    fmt: str = "bin",
+    owner_id: str | None = None,
+    role: str | None = None,
+    logical_path: str | None = None,
+    original_path: str | None = None,
+) -> dict:
+    sha256 = hashlib.sha256(data).hexdigest()
+    _write_bytes_atomic(data, _artifact_path(store, sha256))
+    artifact = _register(store, sha256, len(data), fmt, original_path)
+    if owner_id:
+        _link_owner(store, owner_id, sha256, role or "file", logical_path)
+    return artifact
+
+
+def ingest_path(
+    store: Store,
+    path: str | Path,
+    owner_id: str | None = None,
+    role: str | None = None,
+    logical_path: str | None = None,
+    fmt: str | None = None,
+) -> dict:
+    src = Path(path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Artifact file not found: {src}")
+    digest = hashlib.sha256()
+    with src.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    sha256 = digest.hexdigest()
+    _copy_atomic(src, _artifact_path(store, sha256))
+    fmt_val = fmt or _format_for(src)
+    if not fmt_val or fmt_val == "bin":
+        fmt_val = (mimetypes.guess_type(src.name)[0] or "bin").split("/")[-1]
+    artifact = _register(store, sha256, src.stat().st_size, fmt_val, str(src))
+    if owner_id:
+        _link_owner(store, owner_id, sha256, role or "file", logical_path or src.name)
+    return artifact
+
+
+def attach_artifact(
+    store: Store,
+    owner_id: str,
+    path: str | Path,
+    role: str = "file",
+    logical_path: str | None = None,
+) -> dict:
+    return ingest_path(store, path, owner_id=owner_id, role=role, logical_path=logical_path)
+
+
+def snapshot_code(
+    store: Store,
+    owner_id: str,
+    path: str | Path,
+    exclude: list[str] | None = None,
+) -> dict:
+    src = Path(path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Code path not found: {src}")
+    if src.is_file():
+        return ingest_path(
+            store, src, owner_id=owner_id, role="code", logical_path=src.name
+        )
+    exclude = exclude or []
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="autoresearch-code-", suffix=".tar.gz")
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with tarfile.open(tmp_path, "w:gz") as tar:
+            for root, dirs, files in os.walk(src):
+                root_path = Path(root)
+                rel_root = root_path.relative_to(src)
+
+                def skipped(rel: Path) -> bool:
+                    parts = rel.parts
+                    if any(
+                        part in DEFAULT_EXCLUDES or part.startswith(".env")
+                        for part in parts
+                    ):
+                        return True
+                    text = rel.as_posix()
+                    return any(fnmatch.fnmatch(text, pat) for pat in exclude)
+
+                dirs[:] = [
+                    d for d in dirs if not skipped(rel_root / d)
+                ]
+                for name in files:
+                    rel = rel_root / name
+                    if skipped(rel):
+                        continue
+                    tar.add(root_path / name, arcname=rel.as_posix())
+        return ingest_path(
+            store,
+            tmp_path,
+            owner_id=owner_id,
+            role="code",
+            logical_path="code.tar.gz",
+            fmt="tar.gz",
+        )
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def get_artifact_info(store: Store, sha256: str) -> dict:
+    settings = store.settings
+    uid = _artifact_uid(settings.project, sha256)
+    rows = store.read(
+        """
+        MATCH (a:Artifact {uid: $uid})
+        OPTIONAL MATCH (o)-[r:HAS_ARTIFACT]->(a)
+        RETURN properties(a) AS a,
+               collect(CASE WHEN o IS NULL THEN NULL ELSE {
+                   owner_id: o.id, owner_kind: head(labels(o)),
+                   role: r.role, logical_path: r.logical_path
+               } END) AS owners
+        """,
+        uid=uid,
+    )
+    if not rows:
+        raise KeyError(f"Artifact not found: {sha256}")
+    artifact = _artifact_dict(rows[0]["a"], store)
+    artifact["owners"] = [o for o in rows[0]["owners"] if o]
+    return artifact
+
+
+def list_artifacts(store: Store, owner_id: str) -> list[dict]:
+    label, owner_uid = _find_owner(store, owner_id)
+    rows = store.read(
+        f"""
+        MATCH (o:{label} {{uid: $owner_uid}})-[r:HAS_ARTIFACT]->(a:Artifact)
+        RETURN properties(a) AS a, r.role AS role, r.logical_path AS logical_path
+        ORDER BY a.created_at
+        """,
+        owner_uid=owner_uid,
+    )
+    result = []
+    for row in rows:
+        item = _artifact_dict(row["a"], store)
+        item["role"] = row["role"]
+        item["logical_path"] = row["logical_path"]
+        result.append(item)
+    return result
+
+
+def _jsonable(value):
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    return str(value)
+
+
+def query_parquet(store: Store, sha256: str, sql: str, limit: int = 100) -> dict:
+    info = get_artifact_info(store, sha256)
+    if "parquet" not in (info.get("format") or "").lower():
+        raise ValueError(f"Artifact is not parquet: {info.get('format')}")
+    path = Path(info["abs_path"])
+    if not path.exists():
+        raise FileNotFoundError(path)
+    cleaned = sql.strip().rstrip(";").strip()
+    if ";" in cleaned or not cleaned.lower().startswith(("select", "with")):
+        raise ValueError("Only single read-only SELECT/WITH queries are allowed.")
+    limit = max(1, min(int(limit), 1000))
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        con.from_parquet(str(path)).create_view("data")
+        cursor = con.execute(cleaned)
+        columns = [d[0] for d in cursor.description]
+        rows = cursor.fetchmany(limit)
+        payload = [
+            {col: _jsonable(val) for col, val in zip(columns, row)}
+            for row in rows
+        ]
+        return {
+            "columns": columns,
+            "rows": payload,
+            "limit": limit,
+            "artifact": info,
+        }
+    finally:
+        con.close()
