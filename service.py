@@ -382,74 +382,91 @@ def create_experiment(
         for p in profile_docs
     ]
     created = now()
-    store.write(
-        """
-        CREATE (e:Experiment {
-            uid: $uid, project: $project, id: $id, name: $name,
-            description: $description, theme: $theme, status: $status,
-            hypothesis: $hypothesis, motivation: $motivation,
-            observations: $observations, conclusion: $conclusion,
-            limitations: $limitations, next_steps: $next_steps,
-            config_json: $config_json, config_hash: $config_hash,
-            overrides_json: $overrides_json, model_card_json: $model_card_json,
-            profiles_json: $profiles_json,
-            model_name: $model_name, model_type: $model_type,
-            quantization: $quantization, algorithm: $algorithm,
-            created_at: $now, updated_at: $now
-        })
-        """,
-        uid=uid,
-        project=store.settings.project,
-        id=experiment_id,
-        name=name,
-        description=description,
-        theme=theme,
-        status=status,
-        hypothesis=hypothesis,
-        motivation=motivation,
-        observations=observations,
-        conclusion=conclusion,
-        limitations=limitations,
-        next_steps=next_steps,
-        config_json=canonical_json(resolved),
-        config_hash=config_hash,
-        overrides_json=canonical_json(overrides),
-        model_card_json=canonical_json(model),
-        profiles_json=canonical_json(profile_refs),
-        **{k: v for k, v in materialized.items()},
-        now=created,
-    )
-    if parents:
+    with store.transaction() as tx:
         store.write(
             """
-            UNWIND $parent_ids AS parent_id
-            MATCH (e:Experiment {uid: $uid})
-            MATCH (p:Experiment {project: $project, id: parent_id})
-            MERGE (e)-[:DERIVED_FROM]->(p)
+            CREATE (e:Experiment {
+                uid: $uid, project: $project, id: $id, name: $name,
+                description: $description, theme: $theme, status: $status,
+                hypothesis: $hypothesis, motivation: $motivation,
+                observations: $observations, conclusion: $conclusion,
+                limitations: $limitations, next_steps: $next_steps,
+                config_json: $config_json, config_hash: $config_hash,
+                overrides_json: $overrides_json, model_card_json: $model_card_json,
+                profiles_json: $profiles_json,
+                model_name: $model_name, model_type: $model_type,
+                quantization: $quantization, algorithm: $algorithm,
+                created_at: $now, updated_at: $now
+            })
             """,
-            parent_ids=parents,
+            tx=tx,
             uid=uid,
             project=store.settings.project,
+            id=experiment_id,
+            name=name,
+            description=description,
+            theme=theme,
+            status=status,
+            hypothesis=hypothesis,
+            motivation=motivation,
+            observations=observations,
+            conclusion=conclusion,
+            limitations=limitations,
+            next_steps=next_steps,
+            config_json=canonical_json(resolved),
+            config_hash=config_hash,
+            overrides_json=canonical_json(overrides),
+            model_card_json=canonical_json(model),
+            profiles_json=canonical_json(profile_refs),
+            **{k: v for k, v in materialized.items()},
+            now=created,
         )
-    if profile_refs:
-        store.write(
-            """
-            UNWIND $uids AS profile_uid
-            MATCH (e:Experiment {uid: $uid})
-            MATCH (p:Profile {uid: profile_uid})
-            MERGE (e)-[:BASED_ON]->(p)
-            """,
-            uids=[p["uid"] for p in profile_refs],
-            uid=uid,
+        if parents:
+            rows = store.write(
+                """
+                UNWIND $parent_ids AS parent_id
+                MATCH (e:Experiment {uid: $uid})
+                MATCH (p:Experiment {project: $project, id: parent_id})
+                MERGE (e)-[:DERIVED_FROM]->(p)
+                RETURN count(DISTINCT p.uid) AS matched
+                """,
+                tx=tx,
+                parent_ids=parents,
+                uid=uid,
+                project=store.settings.project,
+            )
+            matched = rows[0]["matched"] if rows else 0
+            if matched != len(parents):
+                raise ValueError(
+                    f"Missing parent reference for experiment {experiment_id}"
+                )
+        if profile_refs:
+            rows = store.write(
+                """
+                UNWIND $uids AS profile_uid
+                MATCH (e:Experiment {uid: $uid})
+                MATCH (p:Profile {uid: profile_uid})
+                MERGE (e)-[:BASED_ON]->(p)
+                RETURN count(DISTINCT p.uid) AS matched
+                """,
+                tx=tx,
+                uids=[p["uid"] for p in profile_refs],
+                uid=uid,
+            )
+            matched = rows[0]["matched"] if rows else 0
+            if matched != len(profile_refs):
+                raise ValueError(
+                    f"Missing profile reference for experiment {experiment_id}"
+                )
+        artifacts.ingest_bytes(
+            store,
+            canonical_json(resolved).encode("utf-8"),
+            fmt="json",
+            owner_id=experiment_id,
+            role="config",
+            logical_path="config.json",
+            tx=tx,
         )
-    artifacts.ingest_bytes(
-        store,
-        canonical_json(resolved).encode("utf-8"),
-        fmt="json",
-        owner_id=experiment_id,
-        role="config",
-        logical_path="config.json",
-    )
     return get_experiment(store, experiment_id)
 
 
@@ -638,42 +655,52 @@ def create_run(
     if store.read("MATCH (r:Run {uid: $uid}) RETURN r.uid LIMIT 1", uid=uid):
         raise ValueError(f"Run already exists: {run_id}")
     started = started_at or now()
-    store.write(
-        """
-        CREATE (r:Run {
-            uid: $uid, project: $project, id: $id, experiment_id: $experiment_id,
-            command_json: $command_json, seed: $seed, status: $status,
-            assessment: 'unverified', assessment_history_json: '[]',
-            git_commit: $git_commit, hardware_json: $hardware_json,
-            metadata_json: $metadata_json, started_at: $started_at,
-            finished_at: $finished_at, exit_code: $exit_code,
-            created_at: $now, updated_at: $now
-        })
-        """,
-        uid=uid,
-        project=store.settings.project,
-        id=run_id,
-        experiment_id=experiment_id,
-        command_json=canonical_json(command or []),
-        seed=seed,
-        status=status,
-        git_commit=git_commit,
-        hardware_json=canonical_json(hardware or {}),
-        metadata_json=canonical_json(metadata or {}),
-        started_at=started,
-        finished_at=finished_at,
-        exit_code=exit_code,
-        now=now(),
-    )
-    store.write(
-        """
-        MATCH (e:Experiment {uid: $experiment_uid})
-        MATCH (r:Run {uid: $run_uid})
-        MERGE (e)-[:HAS_RUN]->(r)
-        """,
-        experiment_uid=_experiment_uid(store, experiment_id),
-        run_uid=uid,
-    )
+    with store.transaction() as tx:
+        store.write(
+            """
+            CREATE (r:Run {
+                uid: $uid, project: $project, id: $id, experiment_id: $experiment_id,
+                command_json: $command_json, seed: $seed, status: $status,
+                assessment: 'unverified', assessment_history_json: '[]',
+                git_commit: $git_commit, hardware_json: $hardware_json,
+                metadata_json: $metadata_json, started_at: $started_at,
+                finished_at: $finished_at, exit_code: $exit_code,
+                created_at: $now, updated_at: $now
+            })
+            """,
+            tx=tx,
+            uid=uid,
+            project=store.settings.project,
+            id=run_id,
+            experiment_id=experiment_id,
+            command_json=canonical_json(command or []),
+            seed=seed,
+            status=status,
+            git_commit=git_commit,
+            hardware_json=canonical_json(hardware or {}),
+            metadata_json=canonical_json(metadata or {}),
+            started_at=started,
+            finished_at=finished_at,
+            exit_code=exit_code,
+            now=now(),
+        )
+        rows = store.write(
+            """
+            MATCH (e:Experiment {uid: $experiment_uid})
+            MATCH (r:Run {uid: $run_uid})
+            MERGE (e)-[:HAS_RUN]->(r)
+            RETURN count(DISTINCT e.uid) AS matched_owner,
+                   count(DISTINCT r.uid) AS matched_run
+            """,
+            tx=tx,
+            experiment_uid=_experiment_uid(store, experiment_id),
+            run_uid=uid,
+        )
+        matched = rows[0] if rows else {}
+        if matched.get("matched_owner") != 1 or matched.get("matched_run") != 1:
+            raise ValueError(
+                f"Cannot link run {run_id} to missing experiment {experiment_id}"
+            )
     return get_run(store, run_id)
 
 

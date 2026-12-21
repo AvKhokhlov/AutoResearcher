@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -65,12 +66,25 @@ class Store:
     def __exit__(self, *args):
         self.close()
 
-    def read(self, cypher: str, **params: Any) -> list[dict]:
+    def read(self, cypher: str, *, tx=None, **params: Any) -> list[dict]:
+        if tx is not None:
+            return [record.data() for record in tx.run(cypher, **params)]
         with self.driver.session() as session:
             return [record.data() for record in session.run(cypher, **params)]
 
-    def write(self, cypher: str, **params: Any) -> list[dict]:
-        return self.read(cypher, **params)
+    def write(self, cypher: str, *, tx=None, **params: Any) -> list[dict]:
+        return self.read(cypher, tx=tx, **params)
+
+    @contextmanager
+    def transaction(self):
+        with self.driver.session() as session:
+            tx = session.begin_transaction()
+            try:
+                yield tx
+                tx.commit()
+            except Exception:
+                tx.rollback()
+                raise
 
     def init_schema(self) -> None:
         constraints = []

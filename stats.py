@@ -8,8 +8,10 @@ GROUP_FIELDS = ("dataset", "split", "game")
 DEFAULT_RUN_STATUSES = frozenset({"completed"})
 
 
-def _metric_entries(rows: list[dict], metric: str) -> dict[str, list[tuple[float, str | None]]]:
-    grouped: dict[str, list[tuple[float, str | None]]] = {}
+def _metric_entries(
+    rows: list[dict], metric: str
+) -> dict[str, list[tuple[float, str | None, tuple]]]:
+    grouped: dict[str, list[tuple[float, str | None, tuple]]] = {}
     for row in rows:
         props = row["s"]
         metrics = json.loads(props.get("metrics_json") or "{}")
@@ -17,14 +19,14 @@ def _metric_entries(rows: list[dict], metric: str) -> dict[str, list[tuple[float
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
         grouped.setdefault(row["experiment_id"], []).append(
-            (float(value), row.get("run_id"))
+            (float(value), row.get("run_id"), _group_key(row))
         )
     return grouped
 
 
 def _metric_values(rows: list[dict], metric: str) -> dict[str, list[float]]:
     return {
-        experiment_id: [value for value, _ in entries]
+        experiment_id: [value for value, _, _ in entries]
         for experiment_id, entries in _metric_entries(rows, metric).items()
     }
 
@@ -56,6 +58,21 @@ def _group_id(key: tuple) -> str:
 
 def _group_sort_key(key: tuple) -> tuple[str, ...]:
     return tuple("" if value is None else str(value) for value in key)
+
+
+def _coverage(group_keys: list[tuple], present_groups: set) -> dict:
+    all_ids = [_group_id(group_key) for group_key in group_keys]
+    present_ids = [
+        _group_id(group_key)
+        for group_key in group_keys
+        if group_key in present_groups
+    ]
+    missing_ids = [group_id for group_id in all_ids if group_id not in present_ids]
+    return {
+        "groups_present": present_ids,
+        "groups_missing": missing_ids,
+        "complete": not missing_ids,
+    }
 
 
 def _result_rows(
@@ -155,8 +172,8 @@ def _leaderboard_rows(
         )
     board = []
     for experiment_id, pairs in entries.items():
-        values = [value for value, _ in pairs]
-        run_ids = {run_id for _, run_id in pairs if run_id is not None}
+        values = [value for value, _, _ in pairs]
+        run_ids = {run_id for _, run_id, _ in pairs if run_id is not None}
         item = dict(meta[experiment_id])
         item.update(_summary(values))
         item.update(
@@ -227,27 +244,14 @@ def leaderboard(
     else:
         group_key = group_keys[0] if len(group_keys) == 1 else None
         board = _leaderboard_rows(rows, metric, group_key)[:limit]
-    all_group_ids = [_group_id(group_key) for group_key in group_keys]
-    present_by_experiment: dict[str, set] = {}
-    for row in rows:
-        present_by_experiment.setdefault(row["experiment_id"], set()).add(
-            _group_key(row)
-        )
-    for row in board:
-        present = present_by_experiment.get(row["experiment_id"], set())
-        present_ids = [
-            group_id
-            for group_key, group_id in zip(group_keys, all_group_ids)
-            if group_key in present
-        ]
-        missing_ids = [
-            group_id for group_id in all_group_ids if group_id not in present_ids
-        ]
-        row["coverage"] = {
-            "groups_present": present_ids,
-            "groups_missing": missing_ids,
-            "complete": not missing_ids,
+    metric_present_by_experiment: dict[str, set] = {}
+    for experiment_id, entries in _metric_entries(rows, metric).items():
+        metric_present_by_experiment[experiment_id] = {
+            group_key for _, _, group_key in entries
         }
+    for row in board:
+        present = metric_present_by_experiment.get(row["experiment_id"], set())
+        row["coverage"] = _coverage(group_keys, present)
     return board
 
 
@@ -281,7 +285,6 @@ def compare_experiments(
     )
     rows = [row for row in rows if row["experiment_id"] in ids]
     group_keys = sorted({_group_key(row) for row in rows}, key=_group_sort_key)
-    all_group_ids = [_group_id(group_key) for group_key in group_keys]
     mixed = len(group_keys) > 1
     result = {}
     for experiment_id in ids:
@@ -307,21 +310,15 @@ def compare_experiments(
                     "quantization": row.get("quantization"),
                 }
             )
-        present_groups = {
-            _group_key(row) for row in exp_rows
-        }
-        present_ids = [
-            _group_id(group_key)
-            for group_key in group_keys
-            if group_key in present_groups
-        ]
-        summary["coverage"] = {
-            "groups_present": present_ids,
-            "groups_missing": [
-                group_id for group_id in all_group_ids if group_id not in present_ids
-            ],
-            "complete": len(present_ids) == len(all_group_ids),
-        }
+        present_groups = {_group_key(row) for row in exp_rows}
+        summary["coverage"] = _coverage(group_keys, present_groups)
+        metric_coverage = {}
+        for metric in metrics:
+            entries = _metric_entries(exp_rows, metric).get(experiment_id, [])
+            present = {group_key for _, _, group_key in entries}
+            metric_coverage[metric] = _coverage(group_keys, present)
+        summary["metric_coverage"] = metric_coverage
+        summary["coverage_by_metric"] = metric_coverage
         if mixed:
             groups_payload = {}
             for group_key in group_keys:
@@ -340,11 +337,11 @@ def compare_experiments(
                 entry["metrics"] = {}
                 for metric in metrics:
                     pairs = _metric_entries(group_rows, metric).get(experiment_id, [])
-                    values = [value for value, _ in pairs]
+                    values = [value for value, _, _ in pairs]
                     if values:
                         summary_metric = _summary(values)
                         metric_run_count = len(
-                            {run_id for _, run_id in pairs if run_id is not None}
+                            {run_id for _, run_id, _ in pairs if run_id is not None}
                         )
                         summary_metric["run_count"] = metric_run_count
                         summary_metric["unique_run_count"] = metric_run_count
@@ -356,11 +353,11 @@ def compare_experiments(
         if not mixed or aggregation is not None:
             for metric in metrics:
                 pairs = _metric_entries(exp_rows, metric).get(experiment_id, [])
-                values = [value for value, _ in pairs]
+                values = [value for value, _, _ in pairs]
                 if values:
                     summary_metric = _summary(values)
                     metric_run_count = len(
-                        {run_id for _, run_id in pairs if run_id is not None}
+                        {run_id for _, run_id, _ in pairs if run_id is not None}
                     )
                     summary_metric["run_count"] = metric_run_count
                     summary_metric["unique_run_count"] = metric_run_count

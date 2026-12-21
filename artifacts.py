@@ -3,7 +3,6 @@ import gzip
 import hashlib
 import mimetypes
 import os
-import shutil
 import stat
 import tarfile
 import tempfile
@@ -41,30 +40,45 @@ def _format_for(path: Path, fmt: str | None = None) -> str:
     return path.suffix.lstrip(".").lower() or "bin"
 
 
-def _copy_atomic(src: Path, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        return
-    tmp = dest.with_name(f"{dest.name}.tmp-{os.getpid()}")
-    try:
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, dest)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+def _file_digest(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
 
 
-def _write_bytes_atomic(data: bytes, dest: Path) -> None:
+def _publish_staged(tmp_path: Path, dest: Path, sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
+        actual_sha, actual_size = _file_digest(dest)
+        if actual_sha != sha256:
+            raise RuntimeError(
+                f"Stored artifact {dest} does not match expected sha256 {sha256} "
+                f"(found {actual_sha}, {actual_size} bytes); refusing to overwrite"
+            )
+        tmp_path.unlink()
         return
-    tmp = dest.with_name(f"{dest.name}.tmp-{os.getpid()}")
+    os.replace(tmp_path, dest)
+
+
+def _write_bytes_atomic(data: bytes, dest: Path, sha256: str | None = None) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    digest = sha256 or hashlib.sha256(data).hexdigest()
+    tmp_path: Path | None = None
     try:
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=f"ingest-{os.getpid()}-", dir=dest.parent, delete=False
+        ) as staged:
+            tmp_path = Path(staged.name)
+            staged.write(data)
+        _publish_staged(tmp_path, dest, digest)
+        tmp_path = None
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
 
 
 def _register(
@@ -73,6 +87,8 @@ def _register(
     size_bytes: int,
     fmt: str,
     original_path: str | None = None,
+    *,
+    tx=None,
 ) -> dict:
     settings = store.settings
     uid = _artifact_uid(settings.project, sha256)
@@ -86,6 +102,7 @@ def _register(
             a.created_at = coalesce(a.created_at, $now)
         RETURN properties(a) AS a
         """,
+        tx=tx,
         uid=uid,
         project=settings.project,
         sha256=sha256,
@@ -105,11 +122,12 @@ def _artifact_dict(props: dict, store: Store) -> dict:
     return result
 
 
-def _find_owner(store: Store, owner_id: str) -> tuple[str, str]:
+def _find_owner(store: Store, owner_id: str, *, tx=None) -> tuple[str, str]:
     settings = store.settings
     for label in ("Experiment", "Run"):
         rows = store.read(
             f"MATCH (o:{label} {{project: $project, id: $id}}) RETURN o.uid AS uid LIMIT 1",
+            tx=tx,
             project=settings.project,
             id=owner_id,
         )
@@ -119,22 +137,32 @@ def _find_owner(store: Store, owner_id: str) -> tuple[str, str]:
 
 
 def _link_owner(
-    store: Store, owner_id: str, sha256: str, role: str, logical_path: str | None = None
+    store: Store,
+    owner_id: str,
+    sha256: str,
+    role: str,
+    logical_path: str | None = None,
+    *,
+    tx=None,
 ) -> None:
     settings = store.settings
-    label, owner_uid = _find_owner(store, owner_id)
+    label, owner_uid = _find_owner(store, owner_id, tx=tx)
     artifact_uid = _artifact_uid(settings.project, sha256)
+    resolved_path = logical_path if logical_path is not None else sha256
     store.write(
         f"""
         MATCH (o:{label} {{uid: $owner_uid}})
         MATCH (a:Artifact {{uid: $artifact_uid}})
-        MERGE (o)-[r:HAS_ARTIFACT]->(a)
-        SET r.role = $role, r.logical_path = coalesce($logical_path, a.sha256)
+        MERGE (o)-[r:HAS_ARTIFACT {{
+            role: $role,
+            logical_path: $resolved_path
+        }}]->(a)
         """,
+        tx=tx,
         owner_uid=owner_uid,
         artifact_uid=artifact_uid,
         role=role,
-        logical_path=logical_path,
+        resolved_path=resolved_path,
     )
 
 
@@ -146,12 +174,14 @@ def ingest_bytes(
     role: str | None = None,
     logical_path: str | None = None,
     original_path: str | None = None,
+    *,
+    tx=None,
 ) -> dict:
     sha256 = hashlib.sha256(data).hexdigest()
-    _write_bytes_atomic(data, _artifact_path(store, sha256))
-    artifact = _register(store, sha256, len(data), fmt, original_path)
+    _write_bytes_atomic(data, _artifact_path(store, sha256), sha256)
+    artifact = _register(store, sha256, len(data), fmt, original_path, tx=tx)
     if owner_id:
-        _link_owner(store, owner_id, sha256, role or "file", logical_path)
+        _link_owner(store, owner_id, sha256, role or "file", logical_path, tx=tx)
     return artifact
 
 
@@ -166,16 +196,33 @@ def ingest_path(
     src = Path(path).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Artifact file not found: {src}")
+    store.settings.store_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
-    with src.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    sha256 = digest.hexdigest()
-    _copy_atomic(src, _artifact_path(store, sha256))
+    size = 0
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f"ingest-{os.getpid()}-",
+            dir=store.settings.store_dir,
+            delete=False,
+        ) as staged:
+            tmp_path = Path(staged.name)
+            with src.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    staged.write(chunk)
+                    size += len(chunk)
+        sha256 = digest.hexdigest()
+        _publish_staged(tmp_path, _artifact_path(store, sha256), sha256)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
     fmt_val = fmt or _format_for(src)
     if not fmt_val or fmt_val == "bin":
         fmt_val = (mimetypes.guess_type(src.name)[0] or "bin").split("/")[-1]
-    artifact = _register(store, sha256, src.stat().st_size, fmt_val, str(src))
+    artifact = _register(store, sha256, size, fmt_val, str(src))
     if owner_id:
         _link_owner(store, owner_id, sha256, role or "file", logical_path or src.name)
     return artifact
@@ -309,7 +356,7 @@ def list_artifacts(store: Store, owner_id: str) -> list[dict]:
         f"""
         MATCH (o:{label} {{uid: $owner_uid}})-[r:HAS_ARTIFACT]->(a:Artifact)
         RETURN properties(a) AS a, r.role AS role, r.logical_path AS logical_path
-        ORDER BY a.created_at
+        ORDER BY a.created_at, r.logical_path, r.role
         """,
         owner_uid=owner_uid,
     )
