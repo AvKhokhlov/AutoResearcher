@@ -290,8 +290,17 @@ def leaderboard(
     include_invalid: bool = False,
     filters: dict | None = None,
     limit: int = 100,
+    include_incomplete: bool = False,
+    include_all_statuses: bool = False,
+    statuses: list[str] | None = None,
+    dataset: str | None = None,
+    split: str | None = None,
+    game: str | None = None,
+    aggregation: str | None = None,
 ) -> dict:
-    """Aggregate a metric per experiment (root subtree or whole project), sorted descending."""
+    """Aggregate a metric per experiment (root subtree or whole project), sorted descending.
+    Defaults to completed runs; mixed games/datasets/splits are returned as separate groups.
+    Use include_incomplete/statuses for diagnostics and aggregation='mean' to pool groups."""
     return {
         "items": stats.leaderboard(
             _store(),
@@ -300,6 +309,13 @@ def leaderboard(
             include_invalid=include_invalid,
             filters=filters,
             limit=limit,
+            include_incomplete=include_incomplete,
+            include_all_statuses=include_all_statuses,
+            statuses=statuses,
+            dataset=dataset,
+            split=split,
+            game=game,
+            aggregation=aggregation,
         )
     }
 
@@ -309,10 +325,28 @@ def compare_experiments(
     experiment_ids: list[str],
     metrics: list[str],
     include_invalid: bool = False,
+    include_incomplete: bool = False,
+    include_all_statuses: bool = False,
+    statuses: list[str] | None = None,
+    dataset: str | None = None,
+    split: str | None = None,
+    game: str | None = None,
+    aggregation: str | None = None,
 ) -> dict:
-    """Compare direct results of several experiments for selected metrics."""
+    """Compare direct results of several experiments for selected metrics.
+    Mixed games/datasets/splits are reported per group with coverage."""
     return stats.compare_experiments(
-        _store(), experiment_ids, metrics, include_invalid=include_invalid
+        _store(),
+        experiment_ids,
+        metrics,
+        include_invalid=include_invalid,
+        include_incomplete=include_incomplete,
+        include_all_statuses=include_all_statuses,
+        statuses=statuses,
+        dataset=dataset,
+        split=split,
+        game=game,
+        aggregation=aggregation,
     )
 
 

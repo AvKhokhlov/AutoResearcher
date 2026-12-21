@@ -1,8 +1,10 @@
 import fnmatch
+import gzip
 import hashlib
 import mimetypes
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 from datetime import date, datetime
@@ -189,6 +191,30 @@ def attach_artifact(
     return ingest_path(store, path, owner_id=owner_id, role=role, logical_path=logical_path)
 
 
+def _snapshot_entry(rel: Path, entry_stat: os.stat_result) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(rel.as_posix())
+    info.mtime = 0
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.pax_headers = {}
+    if stat.S_ISLNK(entry_stat.st_mode):
+        info.type = tarfile.SYMTYPE
+        info.mode = 0o777
+        info.size = 0
+    elif stat.S_ISDIR(entry_stat.st_mode):
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        info.size = 0
+        info.name = info.name.rstrip("/") + "/"
+    else:
+        info.type = tarfile.REGTYPE
+        info.mode = 0o755 if entry_stat.st_mode & 0o111 else 0o644
+        info.size = entry_stat.st_size
+    return info
+
+
 def snapshot_code(
     store: Store,
     owner_id: str,
@@ -203,33 +229,45 @@ def snapshot_code(
             store, src, owner_id=owner_id, role="code", logical_path=src.name
         )
     exclude = exclude or []
+
+    def skipped(rel: Path) -> bool:
+        parts = rel.parts
+        if any(
+            part in DEFAULT_EXCLUDES or part.startswith(".env") for part in parts
+        ):
+            return True
+        text = rel.as_posix()
+        return any(fnmatch.fnmatch(text, pat) for pat in exclude)
+
+    def add_entries(tar: tarfile.TarFile, directory: Path, rel_dir: Path) -> None:
+        for entry in sorted(directory.iterdir(), key=lambda item: item.name):
+            rel = rel_dir / entry.name
+            if skipped(rel):
+                continue
+            entry_stat = entry.stat(follow_symlinks=False)
+            info = _snapshot_entry(rel, entry_stat)
+            if stat.S_ISLNK(entry_stat.st_mode):
+                info.linkname = os.readlink(entry)
+                tar.addfile(info)
+            elif stat.S_ISDIR(entry_stat.st_mode):
+                tar.addfile(info)
+                add_entries(tar, entry, rel)
+            else:
+                with entry.open("rb") as handle:
+                    tar.addfile(info, handle)
+
     tmp_fd, tmp_name = tempfile.mkstemp(prefix="autoresearch-code-", suffix=".tar.gz")
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
     try:
-        with tarfile.open(tmp_path, "w:gz") as tar:
-            for root, dirs, files in os.walk(src):
-                root_path = Path(root)
-                rel_root = root_path.relative_to(src)
-
-                def skipped(rel: Path) -> bool:
-                    parts = rel.parts
-                    if any(
-                        part in DEFAULT_EXCLUDES or part.startswith(".env")
-                        for part in parts
-                    ):
-                        return True
-                    text = rel.as_posix()
-                    return any(fnmatch.fnmatch(text, pat) for pat in exclude)
-
-                dirs[:] = [
-                    d for d in dirs if not skipped(rel_root / d)
-                ]
-                for name in files:
-                    rel = rel_root / name
-                    if skipped(rel):
-                        continue
-                    tar.add(root_path / name, arcname=rel.as_posix())
+        with tmp_path.open("wb") as output:
+            with gzip.GzipFile(
+                filename="", fileobj=output, mode="wb", mtime=0
+            ) as compressed:
+                with tarfile.open(
+                    fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT
+                ) as tar:
+                    add_entries(tar, src, Path())
         return ingest_path(
             store,
             tmp_path,

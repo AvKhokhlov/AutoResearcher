@@ -7,7 +7,6 @@ from .db import (
     Store,
     canonical_json,
     content_hash,
-    deep_merge,
     now,
     safe_metric_key,
     validate_id,
@@ -26,7 +25,9 @@ RESEARCH_FIELDS = {
     "next_steps",
 }
 RUN_STATUSES = {"pending", "running", "completed", "failed", "interrupted"}
+TERMINAL_RUN_STATUSES = {"completed", "failed", "interrupted"}
 ASSESSMENTS = {"unverified", "valid", "disputed", "invalid"}
+_MISSING = object()
 
 
 def _uid(store: Store, item_id: str) -> str:
@@ -122,15 +123,130 @@ def _require_run(store: Store, run_id: str) -> dict:
 
 
 def _override_has_path(overrides: dict, path: list[str]) -> bool:
-    current = overrides
-    for key in path:
+    current: object = overrides
+    for index, key in enumerate(path):
         if not isinstance(current, dict) or key not in current:
             return False
         current = current[key]
+        if index < len(path) - 1 and not isinstance(current, dict):
+            return True
     return True
 
 
-def _merge_sources(sources: list[dict], overrides: dict) -> tuple[dict, list[str]]:
+def _clone(value):
+    if value is _MISSING:
+        return _MISSING
+    return json.loads(json.dumps(value, default=str))
+
+
+def _same_value(left, right) -> bool:
+    if left is _MISSING or right is _MISSING:
+        return left is right
+    return left == right
+
+
+def _model_identity(model) -> object:
+    if isinstance(model, dict):
+        if model.get("name") not in (None, ""):
+            return model.get("name")
+        if model.get("model_name") not in (None, ""):
+            return model.get("model_name")
+    return _MISSING
+
+
+def _merge_config(base: dict, override: dict, *, replace_model: bool = False) -> dict:
+    result = _clone(base) if isinstance(base, dict) else {}
+    for key, value in (override or {}).items():
+        if not isinstance(value, dict) or key not in result or not isinstance(result[key], dict):
+            result[key] = _clone(value)
+            continue
+        current = result[key]
+        if key == "model":
+            current_id = _model_identity(current)
+            override_id = _model_identity(value)
+            if replace_model or (
+                override_id is not _MISSING
+                and (current_id is _MISSING or override_id != current_id)
+            ):
+                result[key] = _clone(value)
+                continue
+        result[key] = _merge_config(current, value)
+    return result
+
+
+def _model_was_replaced(base, values: list) -> bool:
+    base_id = _model_identity(base) if isinstance(base, dict) else _MISSING
+    if base_id is _MISSING:
+        return any(
+            isinstance(value, dict) and _model_identity(value) is not _MISSING
+            for value in values
+        )
+    for value in values:
+        if not isinstance(value, dict):
+            continue
+        value_id = _model_identity(value)
+        if value_id is not _MISSING and value_id != base_id:
+            return True
+    return False
+
+
+def _resolve_atomic(
+    base, values: list, path: list[str], overrides: dict, conflicts: list[str]
+):
+    changes: list = []
+    for value in values:
+        if _same_value(value, base):
+            continue
+        if not any(_same_value(value, existing) for existing in changes):
+            changes.append(value)
+    if not changes:
+        return _clone(base)
+    if len(changes) == 1:
+        return _clone(changes[0])
+    if not _override_has_path(overrides, path):
+        conflicts.append(".".join(path))
+    ordered = sorted(
+        changes,
+        key=lambda value: "<missing>" if value is _MISSING else canonical_json(value),
+    )
+    return _clone(ordered[0])
+
+
+def _resolve_three_way(base, values: list, path, overrides, conflicts):
+    candidates = [value for value in [base, *values] if value is not _MISSING]
+    if candidates and all(isinstance(value, dict) for value in candidates):
+        if path and path[-1] == "model" and _model_was_replaced(base, values):
+            return _resolve_atomic(base, values, path, overrides, conflicts)
+        keys: set[str] = set()
+        for item in [base, *values]:
+            if isinstance(item, dict):
+                keys.update(item.keys())
+        result: dict = {}
+        for key in sorted(keys):
+            child_base = base.get(key, _MISSING) if isinstance(base, dict) else _MISSING
+            child_values = [
+                value.get(key, _MISSING) if isinstance(value, dict) else _MISSING
+                for value in values
+            ]
+            child = _resolve_three_way(
+                child_base, child_values, path + [key], overrides, conflicts
+            )
+            if child is not _MISSING:
+                result[key] = child
+        return result
+    return _resolve_atomic(base, values, path, overrides, conflicts)
+
+
+def _merge_sources(
+    sources: list[dict], overrides: dict, base: dict | None = None
+) -> tuple[dict, list[str]]:
+    sources = [source or {} for source in sources]
+    if not sources:
+        return {}, []
+    if base is not None:
+        conflicts: list[str] = []
+        merged = _resolve_three_way(base, sources, [], overrides or {}, conflicts)
+        return (merged if isinstance(merged, dict) else {}), sorted(set(conflicts))
     merged: dict = {}
     conflicts: list[str] = []
 
@@ -138,16 +254,48 @@ def _merge_sources(sources: list[dict], overrides: dict) -> tuple[dict, list[str
         for key, value in src.items():
             next_path = path + [key]
             if key not in dst:
-                dst[key] = json.loads(json.dumps(value, default=str))
+                dst[key] = _clone(value)
             elif isinstance(dst[key], dict) and isinstance(value, dict):
                 merge(dst[key], value, next_path)
             elif dst[key] != value:
-                if not _override_has_path(overrides, next_path):
+                if not _override_has_path(overrides or {}, next_path):
                     conflicts.append(".".join(next_path))
 
     for source in sources:
         merge(merged, source, [])
     return merged, sorted(set(conflicts))
+
+
+def _nearest_common_ancestor_config(store: Store, parent_ids: list[str]) -> dict | None:
+    if len(parent_ids) < 2:
+        return None
+    project = store.settings.project
+    depths_per_parent: list[dict[str, int]] = []
+    for parent_id in parent_ids:
+        rows = store.read(
+            """
+            MATCH path = (p:Experiment {project: $project, id: $id})
+                  -[:DERIVED_FROM*0..20]->(a:Experiment {project: $project})
+            RETURN a.id AS id, min(length(path)) AS depth
+            """,
+            project=project,
+            id=parent_id,
+        )
+        depths_per_parent.append({row["id"]: row["depth"] for row in rows})
+    common = set(depths_per_parent[0])
+    for depths in depths_per_parent[1:]:
+        common &= set(depths)
+    if not common:
+        return None
+    scored = sorted(
+        (sum(depths[node_id] for depths in depths_per_parent), node_id)
+        for node_id in common
+    )
+    best_score = scored[0][0]
+    nearest = [node_id for score, node_id in scored if score == best_score]
+    if len(nearest) != 1:
+        return None
+    return json.loads(_require_experiment(store, nearest[0])["config_json"])
 
 
 def create_experiment(
@@ -173,8 +321,8 @@ def create_experiment(
         "MATCH (e:Experiment {uid: $uid}) RETURN e.uid LIMIT 1", uid=uid
     ):
         raise ValueError(f"Experiment already exists: {experiment_id}")
-    parents = list(parents or [])
-    profiles = list(profiles or [])
+    parents = list(dict.fromkeys(parents or []))
+    profiles = list(dict.fromkeys(profiles or []))
     overrides = overrides or {}
     if not isinstance(overrides, dict):
         raise ValueError("overrides must be a mapping")
@@ -191,7 +339,10 @@ def create_experiment(
     parent_configs = [json.loads(row["config_json"]) for row in parent_rows]
 
     profile_merged, profile_conflicts = _merge_sources(profile_configs, overrides)
-    parent_merged, parent_conflicts = _merge_sources(parent_configs, overrides)
+    base_config = _nearest_common_ancestor_config(store, parents)
+    parent_merged, parent_conflicts = _merge_sources(
+        parent_configs, overrides, base=base_config
+    )
     conflicts = sorted(set(profile_conflicts + parent_conflicts))
     if conflicts:
         raise ValueError(
@@ -199,7 +350,12 @@ def create_experiment(
             + ", ".join(conflicts)
             + ". Provide explicit overrides for these keys."
         )
-    resolved = deep_merge(deep_merge(profile_merged, parent_merged), overrides)
+    resolved = _merge_config(
+        parent_merged,
+        profile_merged,
+        replace_model=any(profile["type"] == "model" for profile in profile_docs),
+    )
+    resolved = _merge_config(resolved, overrides)
     config_hash = content_hash(resolved)
 
     model = resolved.get("model") if isinstance(resolved.get("model"), dict) else {}
@@ -533,7 +689,6 @@ def update_run(
     metadata: dict | None = None,
     command: list | str | None = None,
 ) -> dict:
-    _require_run(store, run_id)
     if status is not None and status not in RUN_STATUSES:
         raise ValueError(f"status must be one of {sorted(RUN_STATUSES)}")
     props: dict = {}
@@ -543,7 +698,7 @@ def update_run(
         props["exit_code"] = exit_code
     if finished_at is not None:
         props["finished_at"] = finished_at
-    elif status in {"completed", "failed", "interrupted"}:
+    elif status in TERMINAL_RUN_STATUSES:
         props["finished_at"] = now()
     if started_at is not None:
         props["started_at"] = started_at
@@ -555,13 +710,47 @@ def update_run(
         props["metadata_json"] = canonical_json(metadata)
     if command is not None:
         props["command_json"] = canonical_json(command)
-    if props:
-        store.write(
-            "MATCH (r:Run {uid: $uid}) SET r += $props, r.updated_at = $now",
-            uid=_run_uid(store, run_id),
-            props=props,
-            now=now(),
-        )
+    uid = _run_uid(store, run_id)
+    token = uuid.uuid4().hex
+    with store.driver.session() as session:
+        tx = session.begin_transaction()
+        try:
+            row = tx.run(
+                """
+                MATCH (r:Run {uid: $uid})
+                SET r._mutation_lock = $token
+                RETURN properties(r) AS r
+                """,
+                uid=uid,
+                token=token,
+            ).single()
+            if row is None:
+                raise KeyError(f"Run not found: {run_id}")
+            current_status = row["r"].get("status")
+            if props:
+                if current_status in TERMINAL_RUN_STATUSES:
+                    raise ValueError(
+                        f"Run {run_id} is {current_status} and its execution fields are frozen"
+                    )
+                tx.run(
+                    """
+                    MATCH (r:Run {uid: $uid})
+                    SET r += $props, r.updated_at = $now
+                    REMOVE r._mutation_lock
+                    """,
+                    uid=uid,
+                    props=props,
+                    now=now(),
+                )
+            else:
+                tx.run(
+                    "MATCH (r:Run {uid: $uid}) REMOVE r._mutation_lock",
+                    uid=uid,
+                )
+            tx.commit()
+        except Exception:
+            tx.rollback()
+            raise
     return get_run(store, run_id)
 
 

@@ -134,36 +134,77 @@ def get_research_context(
     settings: Settings, experiment_id: str | None = None, max_chars: int = 15000
 ) -> str:
     settings.ensure_dirs()
-    candidates = ["RESEARCH_STATE.md"]
-    if experiment_id:
-        candidates.append(f"experiments/{experiment_id}.md")
-    knowledge_dir = settings.memory_dir / "knowledge"
-    if knowledge_dir.exists():
-        candidates.extend(
-            p.relative_to(settings.memory_dir).as_posix()
-            for p in sorted(knowledge_dir.rglob("*.md"))
-        )
-    parts = []
-    used = 0
-    for rel in candidates:
+    max_chars = max(0, int(max_chars))
+    separator = "\n"
+
+    def block_for(rel: str) -> str:
         content = read_memory(settings, rel).strip()
         if not content:
-            continue
-        block = f"## {rel}\n\n{content}\n"
-        if used + len(block) > max_chars:
-            remaining = max_chars - used
-            if remaining > 100:
-                parts.append(block[:remaining])
-            break
-        parts.append(block)
-        used += len(block)
-    open_tasks = [t for t in list_tasks(settings) if t.get("status") != "done"]
+            return ""
+        return f"## {rel}\n\n{content}\n"
+
+    def add_block(parts: list[str], block: str) -> bool:
+        if not block:
+            return True
+        extra = len(separator) if parts else 0
+        used = len(separator.join(parts))
+        available = max_chars - used - extra
+        if available <= 0:
+            return False
+        if len(block) <= available:
+            parts.append(block)
+            return True
+        piece = block[:available]
+        if piece.strip():
+            parts.append(piece)
+        return False
+
+    parts: list[str] = []
+    state_block = block_for("RESEARCH_STATE.md")
+    experiment_block = block_for(f"experiments/{experiment_id}.md") if experiment_id else ""
+    open_tasks = [
+        task
+        for task in list_tasks(settings)
+        if task.get("status") not in {"done", "cancelled"}
+    ]
+    task_block = ""
     if open_tasks:
         lines = ["## Open tasks"]
         for task in open_tasks:
-            suffix = f" (experiment: {task['experiment_id']})" if task.get("experiment_id") else ""
+            suffix = (
+                f" (experiment: {task['experiment_id']})"
+                if task.get("experiment_id")
+                else ""
+            )
             lines.append(f"- [{task['status']}] {task['id']}: {task['title']}{suffix}")
-        block = "\n".join(lines) + "\n"
-        if used + len(block) <= max_chars:
-            parts.append(block)
-    return "\n".join(parts).strip() or "(no research memory yet)"
+        task_block = "\n".join(lines) + "\n"
+    priority_blocks = [block for block in (task_block, experiment_block) if block]
+    reserve_len = len(separator.join(priority_blocks)) if priority_blocks else 0
+
+    if state_block:
+        if priority_blocks:
+            state_available = max_chars - reserve_len - len(separator)
+            if state_available > 0:
+                parts.append(
+                    state_block
+                    if len(state_block) <= state_available
+                    else state_block[:state_available]
+                )
+        else:
+            add_block(parts, state_block)
+
+    for block in priority_blocks:
+        if not add_block(parts, block):
+            break
+
+    knowledge_dir = settings.memory_dir / "knowledge"
+    if knowledge_dir.exists():
+        for path in sorted(knowledge_dir.rglob("*.md")):
+            rel = path.relative_to(settings.memory_dir).as_posix()
+            if not add_block(parts, block_for(rel)):
+                break
+
+    result = separator.join(parts).strip()
+    if not result:
+        result = "(no research memory yet)"
+    return result[:max_chars]
