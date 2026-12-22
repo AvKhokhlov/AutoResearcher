@@ -1,3 +1,4 @@
+import statistics
 from functools import lru_cache
 
 import plotly.graph_objects as go
@@ -103,6 +104,84 @@ def _lineage_graph(store, project, selected_id):
     st.plotly_chart(fig, width="stretch")
 
 
+def _default_metric(metric_names):
+    for candidate in (
+        "score",
+        "reward",
+        "mean_reward",
+        "win_rate",
+        "success_rate",
+        "accuracy",
+    ):
+        if candidate in metric_names:
+            return candidate
+    return metric_names[0]
+
+
+def _metrics_overview(store, root_id, metric_names, include_invalid):
+    overview = []
+    for metric in metric_names:
+        board = stats.leaderboard(
+            store,
+            root_id=root_id,
+            metric=metric,
+            include_invalid=include_invalid,
+            limit=500,
+        )
+        for row in board:
+            overview.append(
+                {
+                    "metric": metric,
+                    "experiment_id": row["experiment_id"],
+                    "name": row.get("name") or "",
+                    "dataset": row.get("dataset"),
+                    "split": row.get("split"),
+                    "game": row.get("game"),
+                    "mean": row.get("mean"),
+                    "median": row.get("median"),
+                    "std": row.get("std"),
+                    "min": row.get("min"),
+                    "max": row.get("max"),
+                    "result_count": row.get("result_count", row.get("count")),
+                    "run_count": row.get("run_count"),
+                }
+            )
+    overview.sort(
+        key=lambda item: (
+            item["experiment_id"],
+            item["metric"],
+            str(item.get("dataset")),
+            str(item.get("split")),
+            str(item.get("game")),
+        )
+    )
+    return overview
+
+
+def _experiment_metric_summary(results):
+    values_by_metric = {}
+    for result in results:
+        for metric, value in (result.get("metrics") or {}).items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            values_by_metric.setdefault(metric, []).append(float(value))
+    summary = []
+    for metric in sorted(values_by_metric):
+        values = values_by_metric[metric]
+        summary.append(
+            {
+                "metric": metric,
+                "count": len(values),
+                "mean": statistics.fmean(values),
+                "median": statistics.median(values),
+                "std": statistics.stdev(values) if len(values) > 1 else None,
+                "min": min(values),
+                "max": max(values),
+            }
+        )
+    return summary
+
+
 def _leaderboard_page(store):
     st.header("Leaderboard")
     experiments = _experiments(store)
@@ -113,17 +192,28 @@ def _leaderboard_page(store):
     if not metric_names:
         st.info("No results recorded yet.")
         return
-    metric = st.selectbox(
-        "Metric", metric_names, index=metric_names.index("score") if "score" in metric_names else 0
-    )
     include_invalid = st.checkbox("Include invalid/disputed runs", value=False)
+
+    st.subheader(f"All metrics ({len(metric_names)})")
+    overview = _metrics_overview(store, root_id, metric_names, include_invalid)
+    if overview:
+        st.dataframe(overview, width="stretch", hide_index=True)
+    else:
+        st.info("No matching results for any metric.")
+
+    st.subheader("Metric detail")
+    metric = st.selectbox(
+        "Metric",
+        metric_names,
+        index=metric_names.index(_default_metric(metric_names)),
+    )
     board = stats.leaderboard(
         store, root_id=root_id, metric=metric, include_invalid=include_invalid
     )
     if not board:
-        st.info("No matching results.")
+        st.info(f"No matching results for metric {metric!r}.")
         return
-    st.dataframe(board, width="stretch")
+    st.dataframe(board, width="stretch", hide_index=True)
     fig = go.Figure(
         go.Bar(
             x=[row["mean"] for row in board],
@@ -211,6 +301,10 @@ def _experiments_page(store, settings):
             row.update(result.get("metrics") or {})
             rows.append(row)
         st.dataframe(rows, width="stretch")
+        metric_summary = _experiment_metric_summary(results)
+        if metric_summary:
+            st.markdown("**Metric summary**")
+            st.dataframe(metric_summary, width="stretch", hide_index=True)
     else:
         st.caption("No results yet.")
 

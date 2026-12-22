@@ -17,8 +17,19 @@ def _compose_env(settings: Settings) -> dict:
     return env
 
 
+def _repo_root() -> Path:
+    configured = os.environ.get("AUTORESEARCH_ROOT")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    module_dir = Path(__file__).resolve().parent
+    for candidate in (module_dir, module_dir.parent):
+        if (candidate / "docker-compose.yml").is_file():
+            return candidate
+    return module_dir.parent
+
+
 def _compose(settings: Settings, *args: str) -> None:
-    root = Path(__file__).resolve().parent.parent
+    root = _repo_root()
     subprocess.run(
         ["docker", "compose", "-f", str(root / "docker-compose.yml"), *args],
         env=_compose_env(settings),

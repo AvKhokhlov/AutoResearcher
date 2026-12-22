@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoresearch"
+version = "0.1.0"
+description = "Graph-based research experiment tracker with MCP tools"
+requires-python = ">=3.11"
+dependencies = [
+    "neo4j>=5.28,<6",
+    "pydantic>=2",
+    "pyyaml>=6",
+    "mcp>=2",
+    "duckdb>=1.0",
+    "streamlit>=1.35",
+    "plotly>=5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+ar = "autoresearch.cli:main"
+autoresearch-mcp = "autoresearch.mcp_server:main"
+
+[tool.setuptools]
+packages = ["autoresearch"]
+package-dir = { "autoresearch" = "." }
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: tests requiring a real Neo4j instance",
+    "e2e: end-to-end research workflow tests",
+]
