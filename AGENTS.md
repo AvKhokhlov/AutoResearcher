@@ -155,8 +155,8 @@ An independent analysis subagent or OpenCode skill remains optional.
    `AUTORESEARCH_PROJECT` (`ar init`).
 3. In the target repository, add an MCP server entry to its OpenCode configuration with an absolute
    command (`/path/to/AutoResearcher/.venv/bin/autoresearch-mcp`), the target project name and
-   external workspace path. Set `AUTORESEARCH_MCP_PROFILE=research` for the reduced 18-tool
-   research profile; omit it (or use `full`) for all 43 tools. The MCP server reads
+   external workspace path. Set `AUTORESEARCH_MCP_PROFILE=research` for the reduced 21-tool
+   research profile; omit it (or use `full`) for all 46 tools. The MCP server reads
    `AUTORESEARCH_PROJECT` and the profile at process start; use separate entries or restart for a
    different project/profile. Check the installed OpenCode version's MCP schema (`mcp.servers` in
    newer versions; older configs use `mcp.<name>`). See `examples/opencode.json`.
@@ -186,6 +186,14 @@ An independent analysis subagent or OpenCode skill remains optional.
      digest mismatches before spawning.
    - poll with `get_run_status` / `get_run_logs`; compare with `leaderboard` / `compare_experiments`;
      update assessment, experiment notes and research memory
+   - for shared browser analysis use `get_dashboard` / `update_dashboard` / `manage_dashboard`:
+     read the current generation/revision and resolved selection, then submit an atomic operation
+     batch (`set_selection`, `set_reference`, `add_panel`, `update_panel`, `remove_panel`,
+     `set_layout`). Use `expected_cohort_fingerprint` for cohort-dependent operations; on
+     `revision_conflict` re-read and recompute the patch instead of replaying a stale document.
+     Dashboard state lives under `$PROJECT_ROOT/dashboards/live/<workspace>.json`; named layouts are
+     saved under `dashboards/saved/`. Keep scalar metrics in results and histories/tables in
+     artifacts.
 
 ## Experiment/code retrieval
 

@@ -28,6 +28,9 @@ RESEARCH_TOOLS = {
     "stop_run",
     "compare_experiments",
     "query_parquet",
+    "get_dashboard",
+    "update_dashboard",
+    "manage_dashboard",
 }
 
 
@@ -74,20 +77,20 @@ def test_mcp_research_and_full_profiles():
                 await session.initialize()
                 tools = [tool.name for tool in (await session.list_tools()).tools]
                 assert set(tools) == RESEARCH_TOOLS
-                assert len(tools) == 18
+                assert len(tools) == 21
                 hidden = await session.call_tool("list_runs", {"experiment_id": "x"})
                 assert hidden.is_error or "error" in str(hidden).lower()
         async with stdio_client(_server_params("full")) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 tools = [tool.name for tool in (await session.list_tools()).tools]
-                assert len(tools) == 43
+                assert len(tools) == 46
                 assert RESEARCH_TOOLS <= set(tools)
         async with stdio_client(_server_params(None)) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 tools = [tool.name for tool in (await session.list_tools()).tools]
-                assert len(tools) == 43
+                assert len(tools) == 46
 
     asyncio.run(run())
 

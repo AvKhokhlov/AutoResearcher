@@ -3,7 +3,7 @@ from functools import lru_cache
 
 from mcp.server.mcpserver import MCPServer
 
-from . import artifacts, memory, profiles, runner, service, stats, workspace
+from . import artifacts, dashboard_state, memory, profiles, runner, service, stats, workspace
 from .config import Settings, load_settings
 from .db import Store
 
@@ -40,6 +40,9 @@ RESEARCH_TOOL_NAMES = {
     "stop_run",
     "compare_experiments",
     "query_parquet",
+    "get_dashboard",
+    "update_dashboard",
+    "manage_dashboard",
 }
 
 
@@ -525,6 +528,66 @@ def list_presets() -> dict:
 def reconcile_runs(stale_seconds: float = 30.0) -> dict:
     """Reconcile stale tracked runs from durable manifests and heartbeats."""
     return {"items": runner.reconcile_runs(_store(), stale_seconds=stale_seconds)}
+
+
+@_tool("get_dashboard")
+def get_dashboard(
+    workspace_id: str = "main",
+    include_capabilities: bool = True,
+    include_inventory: bool = True,
+    offset: int = 0,
+    limit: int = 100,
+) -> dict:
+    """Read shared dashboard state, resolved selection, version, references and capabilities."""
+    return dashboard_state.get_dashboard(
+        _store(),
+        workspace_id=workspace_id,
+        include_capabilities=include_capabilities,
+        include_inventory=include_inventory,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@_tool("update_dashboard")
+def update_dashboard(
+    workspace_id: str,
+    expected_generation: str,
+    expected_revision: int,
+    operations: list[dict],
+    dry_run: bool = False,
+    expected_cohort_fingerprint: str | None = None,
+) -> dict:
+    """Validate and atomically apply a versioned batch of dashboard operations."""
+    return dashboard_state.update_dashboard(
+        _store(),
+        workspace_id=workspace_id,
+        expected_generation=expected_generation,
+        expected_revision=expected_revision,
+        operations=operations,
+        dry_run=dry_run,
+        writer="agent",
+        expected_cohort_fingerprint=expected_cohort_fingerprint,
+    )
+
+
+@_tool("manage_dashboard")
+def manage_dashboard(
+    action: str,
+    name: str | None = None,
+    workspace_id: str = "main",
+    expected_generation: str | None = None,
+    expected_revision: int | None = None,
+) -> dict:
+    """List, save, load or delete named dashboard views."""
+    return dashboard_state.manage_dashboard(
+        _store(),
+        action=action,
+        name=name,
+        workspace_id=workspace_id,
+        expected_generation=expected_generation,
+        expected_revision=expected_revision,
+    )
 
 
 @_tool("list_metrics")

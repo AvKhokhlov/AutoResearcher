@@ -18,7 +18,9 @@ repository.
   logs, metrics ingestion, cancellation and recovery
 - Editable checkout workspaces bound to derived experiments (`checkout_experiment`,
   `workspace_id`), exact replay, source comparison and objective-aware ranking
-- Reduced `research` MCP tool profile (18 tools) for OpenCode; `full` remains the unset default (43 tools)
+- Reduced `research` MCP tool profile (21 tools) for OpenCode; `full` remains the unset default (46 tools)
+- Interactive experiment-tree dashboard with shared local JSON state, selection/reference/cohort
+  sync, linked panels, radar/heatmap/table views, saved layouts, and TensorBoard/W&B history adapters
 
 ## Requirements
 
@@ -123,13 +125,13 @@ The MCP server reads `AUTORESEARCH_PROJECT` and `AUTORESEARCH_MCP_PROFILE` at pr
 separate server entry per project or restart the agent after changing projects. Initialize that
 project once with `AUTORESEARCH_PROJECT=my-project .venv/bin/ar init`. See `examples/opencode.json`.
 
-`AUTORESEARCH_MCP_PROFILE=research` registers the 18-tool research profile
+`AUTORESEARCH_MCP_PROFILE=research` registers the 21-tool research profile
 (`get_research_context`, `read_memory`, `write_memory`, `search_experiments`, `get_experiment`,
 `get_lineage`, `best_experiment`, `checkout_experiment`, `create_experiment`, `update_experiment`,
 `compare_source`, `list_presets`, `launch_run`, `get_run_status`, `get_run_logs`, `stop_run`,
-`compare_experiments`, `query_parquet`). Unset or `full` keeps all 43 tools available for manual
-registration, artifact administration, profiles, tasks, reports and assessments. Unknown profile
-values are rejected at server startup.
+`compare_experiments`, `query_parquet`, `get_dashboard`, `update_dashboard`, `manage_dashboard`).
+Unset or `full` keeps all 46 tools available for manual registration, artifact administration,
+profiles, tasks, reports and assessments. Unknown profile values are rejected at server startup.
 
 Add a short rule to the target repository's `AGENTS.md`:
 
@@ -232,6 +234,56 @@ Example prompts to the developer agent:
 
 Failed/interrupted runs are preserved, completed execution fields are immutable, and artifacts are
 deduplicated by content hash.
+
+
+## Interactive experiment-tree dashboard
+
+Start the tracker and dashboard as independent local processes sharing the same project home:
+
+```bash
+export AUTORESEARCH_HOME=~/.autoresearch
+export AUTORESEARCH_PROJECT=my-project
+.venv/bin/ar up
+.venv/bin/ar dashboard   # Streamlit UI; experiment tree is the home page
+```
+
+The browser and MCP server synchronize through one validated JSON document per project/workspace:
+
+- `$PROJECT_ROOT/dashboards/live/main.json` — active workspace state (authoritative view definitions)
+- `$PROJECT_ROOT/dashboards/live/main.lock` — stable advisory lock file
+- `$PROJECT_ROOT/dashboards/live/main.previous.json` — last validated recovery copy
+- `$PROJECT_ROOT/dashboards/saved/<name>.json` — immutable named layouts
+
+The active workspace shows project, workspace and revision in the UI. Writes use optimistic
+`expected_generation`/`expected_revision`, atomic write/fsync/replace, a bounded interprocess lock,
+and rollback on validation errors. Malformed live state preserves the damaged file and offers the
+last validated copy for explicit recovery. Query-mode selections return a cohort fingerprint;
+pass `expected_cohort_fingerprint` to reject a cohort-dependent patch after the cohort changed.
+
+MCP tools:
+
+- `get_dashboard(workspace_id, include_capabilities, include_inventory, offset, limit)` — state,
+  resolved selection, cohort fingerprint, version, references and capabilities.
+- `update_dashboard(workspace_id, expected_generation, expected_revision, operations, dry_run=False)`
+  — atomic batch of `set_selection`, `set_reference`, `add_panel`, `update_panel`, `remove_panel`,
+  `set_layout`, `set_metric_definitions` operations. Errors identify the failing operation/metric.
+- `manage_dashboard(action, name, workspace_id, expected_generation, expected_revision)` — list,
+  save, load and delete named views. Saves refuse duplicate names; loading rotates generation and
+  applies content as a fresh live revision.
+
+The UI supports an interactive DAG tree with multi-select, descendant queries, branch
+expand/collapse, reference selection (parent/root/pinned baseline/absolute), missing-parent choice,
+node display presets/custom fields, linked table/radar/heatmap/basic panels, panel add/remove/order,
+and saved views with conflict/reapply handling. Comparison deltas use metric definitions
+(direction, tolerance, units, percentage points, zero-denominator suppression, missing/incomparable
+markers). Radar charts use normalized desirability with configurable bounds and flag incomplete
+polygons and out-of-range values. See `AutoResearcher-dashboard-proposal.md` for the full contract.
+
+Independent history adapters are available in `dashboard_adapters.py`:
+`import_tensorboard` / `import_tensorboard_events` preserve scalar and tensor-backed event counts,
+segments and repeated steps; `import_wandb_history` / `import_wandb` preserve sparse keys and full
+paginated history. Imported histories are normalized into parquet artifacts with original event
+files/exports archived and re-imports idempotent.
 
 ## Configuration inheritance
 
