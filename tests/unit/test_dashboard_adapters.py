@@ -46,11 +46,12 @@ def _event(step, wall, values):
 
 
 def _record(payload):
+    header = struct.pack("<Q", len(payload))
     return (
-        struct.pack("<Q", len(payload))
-        + b"\x00\x00\x00\x00"
+        header
+        + struct.pack("<I", dashboard_adapters._masked_crc(header))
         + payload
-        + b"\x00\x00\x00\x00"
+        + struct.pack("<I", dashboard_adapters._masked_crc(payload))
     )
 
 

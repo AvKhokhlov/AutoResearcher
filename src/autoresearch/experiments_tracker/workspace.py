@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 
 from . import artifacts, service, stats
-from .db import Store, now
+from ..db import Store, now
 
 
 def _workspace_root(settings) -> Path:

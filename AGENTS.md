@@ -13,18 +13,22 @@ directly.
 
 ## Repository layout
 
-This repository contains the tracker implementation:
+Source lives under `src/autoresearch/`:
 
-- `config.py` — external workspace paths and environment settings
-- `db.py` — Neo4j `Store`, schema, transactions and canonical helpers
-- `profiles.py` — YAML model/experiment profiles
-- `service.py` — experiments, inheritance, lineage, runs, results and assessments
-- `artifacts.py` — content-addressed artifact store, code snapshots and parquet queries
-- `stats.py` — leaderboards, comparisons, coverage and reports
-- `memory.py` — research notes, journals and tasks
-- `mcp_server.py` — MCP stdio server for OpenCode and other agents
-- `cli.py` — `ar` CLI (`init`, `up`, `down`, `load-profiles`, `status`, `dashboard`, `mcp`)
+- `src/autoresearch/config.py`, `db.py`, `cli.py` — settings, Neo4j store/schema/transactions, `ar` CLI
+- `src/autoresearch/experiments_tracker/` — `service.py`, `profiles.py`, `stats.py`, `artifacts.py`,
+  `runner.py`, `worker.py`, `workspace.py`
+- `src/autoresearch/memory/` — research notes, journals and tasks
+- `src/autoresearch/mcp/` — MCP stdio server and research/full tool profiles
+- `src/autoresearch/dashboard/` — Streamlit app, shared dashboard state, view/reference logic and
+  history import adapters
+- `src/autoresearch/visualisers/` — generic metric model/transforms, typed panel data resolver and
+  pure Plotly figure builders
 - `tests/` — unit, Neo4j integration and end-to-end workflow tests
+
+Compatibility shim modules at `src/autoresearch/` keep legacy flat imports working. Reinstall
+editable after layout changes. OpenCode is the chat client for research interaction; the dashboard
+does not embed a separate chat UI.
 
 ## Install and run
 

@@ -65,11 +65,11 @@ _VALUE_VISUALIZERS = {
 
 
 def default_metric_definition(name: str, **overrides) -> dict:
-    lower = str(name).lower()
     definition = {
         "name": name,
         "kind": "scalar",
         "unit": None,
+        "scale": None,
         "direction": None,
         "tolerance": 0.0,
         "bounds": None,
@@ -77,22 +77,8 @@ def default_metric_definition(name: str, **overrides) -> dict:
         "dimensions": [],
         "provenance": {},
     }
-    if "accuracy" in lower or "win_rate" in lower or lower.endswith("_pct"):
-        definition.update(
-            {
-                "unit": "pp",
-                "direction": "max",
-                "tolerance": 0.25,
-                "bounds": [0.0, 100.0],
-            }
-        )
-    elif "latency" in lower or "duration" in lower or lower.endswith("_ms"):
-        definition.update({"unit": "ms", "direction": "min", "tolerance": 1.0})
-    elif lower.startswith("eval."):
-        definition.update({"direction": "max", "tolerance": 0.0, "bounds": [0.0, 100.0]})
     for key, value in overrides.items():
-        if value is not None:
-            definition[key] = value
+        definition[key] = value
     return definition
 
 
@@ -381,10 +367,19 @@ def compare_values(
     reference_definition = reference_definition or definition
     unit = definition.get("unit")
     reference_unit = reference_definition.get("unit")
+    scale = str(definition.get("scale") or "").lower()
     direction = definition.get("direction")
+    if direction == "unknown":
+        direction = None
     tolerance = float(definition.get("tolerance") or 0.0)
     if tolerance < 0:
         raise ValueError("tolerance must be non-negative")
+    percentage_points = str(unit).lower() in {
+        "pp",
+        "percentage_points",
+        "percent",
+        "%",
+    } or scale in {"fraction", "ratio", "percent", "percentage", "pp"}
     result = {
         "current": current,
         "reference": reference,
@@ -393,11 +388,12 @@ def compare_values(
         "status": "missing",
         "reason": None,
         "unit": unit,
-        "delta_unit": unit,
+        "scale": definition.get("scale"),
+        "delta_unit": "pp" if percentage_points else unit,
         "direction": direction,
         "tolerance": tolerance,
         "within_tolerance": None,
-        "percentage_points": str(unit).lower() in {"pp", "percentage_points", "percent"},
+        "percentage_points": percentage_points,
         "formatted_delta": None,
     }
     if current is None or reference is None:
@@ -426,16 +422,17 @@ def compare_values(
     result["delta"] = delta
     if reference_value != 0:
         result["relative_change"] = delta / reference_value
+    comparable_delta = delta * 100.0 if scale in {"fraction", "ratio"} else delta
     delta_unit = "pp" if result["percentage_points"] else (unit or "")
-    sign = "+" if delta > 0 else ""
+    sign = "+" if comparable_delta > 0 else ""
     if delta_unit:
-        result["formatted_delta"] = f"{sign}{delta:g} {delta_unit}"
+        result["formatted_delta"] = f"{sign}{comparable_delta:g} {delta_unit}"
     else:
-        result["formatted_delta"] = f"{sign}{delta:g}"
+        result["formatted_delta"] = f"{sign}{comparable_delta:g}"
     if direction == "max":
-        signed = delta
+        signed = comparable_delta
     elif direction == "min":
-        signed = -delta
+        signed = -comparable_delta
     else:
         result["status"] = "neutral"
         result["reason"] = "unknown direction"
@@ -564,11 +561,19 @@ def radar_series(
         if lower == upper:
             raise ValueError(f"Radar axis {metric!r} has degenerate bounds [{lower}, {upper}]")
         bounds_by_axis[metric] = [lower, upper]
-        axis_direction = definition.get("direction") or direction
-        if metric in (definitions or {}) and isinstance(definitions[metric], dict):
-            axis_direction = definitions[metric].get("direction") or axis_direction
+        explicit_definition = (
+            definitions is not None
+            and metric in definitions
+            and isinstance(definitions[metric], dict)
+        )
+        if explicit_definition and "direction" in definitions[metric]:
+            axis_direction = definitions[metric]["direction"]
+        else:
+            axis_direction = definition.get("direction") or direction
+        if axis_direction == "unknown":
+            axis_direction = None
         if axis_direction not in {"max", "min"}:
-            axis_direction = direction
+            raise ValueError(f"Radar axis {metric!r} has unknown direction; declare 'max' or 'min'")
         direction_by_axis[metric] = axis_direction
     series = {}
     table_rows = []

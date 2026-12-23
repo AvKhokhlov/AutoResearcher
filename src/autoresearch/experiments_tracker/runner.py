@@ -12,8 +12,8 @@ import time
 from pathlib import Path
 
 from . import artifacts, service, stats, workspace
-from .config import Settings
-from .db import Store, canonical_json, content_hash, now
+from ..config import Settings
+from ..db import Store, canonical_json, content_hash, now
 
 DEFAULT_EXCLUDE_DIRS = {
     ".git",
@@ -867,7 +867,7 @@ def get_run_status(store: Store, run_id: str) -> dict:
 
 
 def _worker_command(run_id: str) -> list[str]:
-    package_root = Path(__file__).resolve().parent
+    package_root = Path(__file__).resolve().parent.parent
     bootstrap = (
         "import importlib.util, sys\n"
         "from pathlib import Path\n"

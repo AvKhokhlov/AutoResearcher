@@ -1,3 +1,4 @@
+import json
 import statistics
 from functools import lru_cache
 
@@ -13,6 +14,8 @@ from autoresearch import (
     service,
     stats,
 )
+from autoresearch.visualisers import data as visualiser_data
+from autoresearch.visualisers import figures as visualiser_figures
 from autoresearch.config import load_settings
 from autoresearch.db import Store
 
@@ -385,16 +388,12 @@ def _preset_fields(preset, current_fields, available_fields):
     config_fields = [field for field in available_fields if field.startswith("config.")]
     metric_fields = [field for field in available_fields if field.startswith("metrics.")]
     if preset == "Configuration":
-        preferred = [
-            f for f in ("config.model", "quantization") if f in available_fields
-        ]
+        preferred = [f for f in ("config.model", "quantization") if f in available_fields]
         return preferred or config_fields[:2]
     if preset == "Metrics":
         return metric_fields[:8] or [f for f in current_fields if f.startswith("metrics.")]
     if preset == "Compact":
-        preferred = [
-            f for f in ("config.model", "quantization") if f in available_fields
-        ]
+        preferred = [f for f in ("config.model", "quantization") if f in available_fields]
         return preferred or list(current_fields)[:2]
     if preset == "Changes":
         return list(current_fields)
@@ -498,6 +497,49 @@ def _format_field_entry(entry):
     return value_text
 
 
+def _graph_selection_ids(event, visible_ids, node_trace_index):
+    if event is None:
+        return None
+    selection = (
+        event.get("selection") if isinstance(event, dict) else getattr(event, "selection", None)
+    )
+    if selection is None:
+        return None
+    points = (
+        selection.get("points")
+        if isinstance(selection, dict)
+        else getattr(selection, "points", None)
+    )
+    if not points:
+        return None
+    clicked = set()
+    for point in points:
+        if isinstance(point, dict):
+            curve_number = point.get("curve_number")
+            point_index = point.get("point_index")
+            customdata = point.get("customdata")
+        else:
+            curve_number = getattr(point, "curve_number", None)
+            point_index = getattr(point, "point_index", None)
+            customdata = getattr(point, "customdata", None)
+        if curve_number is not None and curve_number != node_trace_index:
+            continue
+        value = None
+        if isinstance(customdata, (list, tuple)) and customdata:
+            value = customdata[0]
+        elif isinstance(customdata, str):
+            value = customdata
+        elif (
+            curve_number == node_trace_index
+            and isinstance(point_index, int)
+            and 0 <= point_index < len(visible_ids)
+        ):
+            value = visible_ids[point_index]
+        if value in visible_ids:
+            clicked.add(value)
+    return clicked
+
+
 def _render_tree_graph(
     store,
     workspace_id,
@@ -597,6 +639,7 @@ def _render_tree_graph(
         labels[experiment_id] = "\n".join(lines)
     fig = go.Figure()
     positions = graph["positions"]
+    edge_trace_count = 0
     for edge in graph["edges"]:
         if edge["source"] not in positions or edge["target"] not in positions:
             continue
@@ -613,8 +656,10 @@ def _render_tree_graph(
                 marker={"size": [5, 5], "color": "#888"},
                 hoverinfo="skip",
                 showlegend=False,
+                name="edges",
             )
         )
+        edge_trace_count += 1
         fig.add_annotation(
             x=x2,
             y=y2,
@@ -632,6 +677,7 @@ def _render_tree_graph(
             text="",
         )
     visible_node_ids = [item for item in visible_ids if item in positions]
+    node_trace_index = edge_trace_count
     if visible_node_ids:
         fig.add_trace(
             go.Scatter(
@@ -642,6 +688,7 @@ def _render_tree_graph(
                 textposition="top center",
                 hovertext=[labels[item] for item in visible_node_ids],
                 hoverinfo="text",
+                customdata=[[item] for item in visible_node_ids],
                 marker={
                     "size": [18 if item in selected_ids else 12 for item in visible_node_ids],
                     "color": [
@@ -650,6 +697,7 @@ def _render_tree_graph(
                     ],
                 },
                 showlegend=False,
+                name="experiments",
             )
         )
     fig.update_layout(
@@ -659,7 +707,45 @@ def _render_tree_graph(
         yaxis=dict(visible=False),
         uirevision=f"{workspace_id}:{root_id}:{scope}",
     )
-    st.plotly_chart(fig, width="stretch", key=f"tree_graph_{workspace_id}_{panel['id']}")
+    graph_event = st.plotly_chart(
+        fig,
+        width="stretch",
+        key=f"tree_graph_{workspace_id}_{panel['id']}",
+        on_select="rerun",
+        selection_mode=("points", "box", "lasso"),
+    )
+    clicked_ids = _graph_selection_ids(graph_event, visible_node_ids, node_trace_index)
+    if clicked_ids:
+        hidden_selected = selected_ids & hidden_ids
+        new_ids = sorted(clicked_ids | hidden_selected)
+        current_selected = sorted(selected_ids)
+        signature = (
+            tuple(new_ids),
+            state["generation"],
+            state["revision"],
+        )
+        sig_key = f"dash_graph_sig_{workspace_id}_{panel['id']}"
+        if new_ids != current_selected and st.session_state.get(sig_key) != signature:
+            st.session_state[sig_key] = signature
+            current_selection = (
+                st.session_state.get(f"dash_current_selection_{workspace_id}")
+                or state.get("selection")
+                or {}
+            )
+            new_selection = {
+                **current_selection,
+                "mode": "explicit",
+                "ids": new_ids,
+            }
+            settings_ctx, store_ctx = _ctx()
+            _commit_browser_ops(
+                store_ctx,
+                settings_ctx,
+                workspace_id,
+                state["generation"],
+                state["revision"],
+                [{"op": "set_selection", "selection": new_selection}],
+            )
     table_rows = []
     for experiment_id in visible_node_ids:
         evaluated = evaluated_by_id[experiment_id]
@@ -848,74 +934,156 @@ def _render_heatmap_panel(workspace_id, state, snapshots, resolution, panel, met
 
 
 def _render_basic_panel(
-    workspace_id, state, snapshots, resolution, panel, available_metrics_list, metric_definitions
+    workspace_id,
+    state,
+    snapshots,
+    resolution,
+    panel,
+    available_metrics_list,
+    metric_definitions,
+    store=None,
 ):
     kind = panel.get("kind")
     selected_ids = dashboard_view.panel_selected_ids(panel, state, resolution, snapshots)
     if not selected_ids:
         st.info("Empty selection")
         return
-    metrics = dashboard_view.resolve_panel_metrics(panel, available_metrics_list)
-    if kind in {"frequency", "frequency_bars", "stacked_bars", "contingency"}:
-        field = (panel.get("fields") or [None])[0]
-        values = []
-        for experiment_id in selected_ids:
-            snapshot = snapshots.get(experiment_id) or {}
-            value = (
-                dashboard_view.resolve_experiment_field(snapshot, field) if field else experiment_id
-            )
-            values.append(value)
-        table = metric_model.frequency_counts(values)
-        md = _md_table(table["rows"], ["label", "count"])
+    if store is None:
+        settings_ctx, store = _ctx()
+    history_bound = bool(
+        panel.get("artifact_sha256")
+        or panel.get("history_artifact")
+        or panel.get("artifact")
+        or panel.get("history")
+    )
+    resolved = visualiser_data.resolve_panel_data(
+        store, state, panel, snapshots, selected_ids=selected_ids
+    )
+    if not resolved.get("available"):
+        if kind not in {"line", "points"} or history_bound:
+            st.info(resolved.get("reason") or "Panel data is unavailable.")
+            return
+        figure = None
+    else:
+        figure, resolved = visualiser_data.build_panel_figure(
+            store,
+            state,
+            panel,
+            snapshots,
+            selected_ids=selected_ids,
+        )
+    if kind == "contingency" and resolved.get("crosstab"):
+        crosstab = resolved["crosstab"]
+        md = _md_table(
+            crosstab["rows"],
+            ["category", *crosstab["second_values"]],
+        )
         if md:
             st.markdown(md)
         return
+    if kind in {"box", "violin"}:
+        values = resolved.get("values") or []
+        trace = (
+            go.Box(y=values, name=str(panel.get("id") or "samples"))
+            if kind == "box"
+            else go.Violin(y=values, name=str(panel.get("id") or "samples"))
+        )
+        figure = go.Figure(trace)
+        figure.update_layout(height=340, uirevision=f"{workspace_id}:{panel['id']}")
+        st.plotly_chart(figure, width="stretch", key=f"{kind}_{workspace_id}_{panel['id']}")
+        return
+    if figure is not None:
+        st.plotly_chart(
+            figure,
+            width="stretch",
+            key=f"visualiser_{workspace_id}_{panel['id']}",
+        )
+        if resolved.get("metric"):
+            st.caption(
+                f"Metric: {resolved['metric']} | "
+                f"source: {resolved.get('aggregation') or resolved.get('kind')} | "
+                f"observations: {len(resolved.get('values') or [])}"
+            )
+        if resolved.get("rows"):
+            columns = list(resolved["rows"][0].keys())
+            md = _md_table(resolved["rows"][:50], columns)
+            if md:
+                st.markdown(md)
+        return
+    metrics = dashboard_view.resolve_panel_metrics(panel, available_metrics_list)
     if not metrics:
         st.info("No metrics configured for panel.")
         return
-    if kind in {"histogram", "box", "violin", "cdf"}:
-        metric = metrics[0]
-        values = [
-            (snapshots.get(experiment_id) or {}).get("metrics", {}).get(metric)
-            for experiment_id in selected_ids
-        ]
-        numeric = [
-            float(value)
-            for value in values
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-        ]
-        if kind == "histogram":
-            fig = go.Figure(go.Histogram(x=numeric))
-        elif kind == "box":
-            fig = go.Figure(go.Box(y=numeric, name=metric))
-        elif kind == "violin":
-            fig = go.Figure(go.Violin(y=numeric, name=metric))
-        else:
-            fig = go.Figure(go.Scatter(x=[0], y=[0], mode="markers"))
-        fig.update_layout(height=320, uirevision=f"{workspace_id}:{panel['id']}")
-        st.plotly_chart(fig, width="stretch", key=f"{kind}_{workspace_id}_{panel['id']}")
-        return
-    fig = go.Figure()
+    series = []
     for experiment_id in selected_ids:
         values = [
             (snapshots.get(experiment_id) or {}).get("metrics", {}).get(metric)
             for metric in metrics
         ]
-        fig.add_trace(
-            go.Scatter(
-                x=metrics,
-                y=values,
-                mode="lines+markers" if kind == "line" else "markers",
-                name=experiment_id,
-            )
+        series.append(
+            {
+                "name": experiment_id,
+                "x": metrics,
+                "y": values,
+            }
         )
-    fig.update_layout(height=340, uirevision=f"{workspace_id}:{panel['id']}")
-    st.plotly_chart(fig, width="stretch", key=f"basic_{workspace_id}_{panel['id']}")
+    if kind in {"line", "points"}:
+        st.caption("Cross-experiment summary (explicitly aggregated values)")
+        fig = visualiser_figures.build_line_figure(
+            series, title=str(panel.get("id") or "Cross-experiment summary")
+        )
+        st.plotly_chart(fig, width="stretch", key=f"summary_{workspace_id}_{panel['id']}")
+        return
+    st.info("This visualizer is unavailable for the selected panel data.")
 
 
 @st.fragment(run_every=0.5)
-def _dashboard_live(settings, store, workspace_id, tree_panel_id):
-    result = _dashboard_base_state(store, workspace_id)
+def _dashboard_live(settings, store, workspace_id):
+    try:
+        state_fast = dashboard_state.read_state(settings, workspace_id, create=True, store=None)
+        panels_preview = state_fast.get("panels") or []
+        lineage_panel = next(
+            (item for item in panels_preview if item.get("kind") in {"lineage", "tree"}),
+            None,
+        )
+        tree_panel_id = (
+            lineage_panel["id"]
+            if lineage_panel
+            else (panels_preview[0]["id"] if panels_preview else "tree")
+        )
+        objective = dashboard_state.resolve_state_objective(state_fast, tree_panel_id)
+        cache_key = json.dumps(
+            {
+                "project": settings.project,
+                "workspace": workspace_id,
+                "objective": objective,
+            },
+            sort_keys=True,
+        )
+        data_rev = dashboard_state.data_revision(store)
+        cached = st.session_state.get(f"dash_data_cache_{workspace_id}")
+        if cached is None or cached.get("key") != cache_key or cached.get("data_rev") != data_rev:
+            snapshots = dashboard_state.load_snapshots(store, objective=objective)
+            st.session_state[f"dash_data_cache_{workspace_id}"] = {
+                "key": cache_key,
+                "data_rev": data_rev,
+                "snapshots": snapshots,
+            }
+        else:
+            snapshots = cached["snapshots"]
+        result = dashboard_state.get_dashboard(
+            store,
+            workspace_id,
+            include_capabilities=True,
+            include_inventory=True,
+            limit=500,
+            snapshots=snapshots,
+        )
+    except dashboard_state.DashboardError:
+        snapshots = {}
+        result = dashboard_state.get_dashboard(
+            store, workspace_id, include_capabilities=True, include_inventory=True
+        )
     if result.get("ok") is False:
         st.warning(result.get("message") or "Dashboard state is malformed.")
         if result.get("recovery_available"):
@@ -929,7 +1097,8 @@ def _dashboard_live(settings, store, workspace_id, tree_panel_id):
                 st.rerun()
         return
     state = result
-    snapshots = dashboard_state.load_snapshots(store)
+    if not snapshots:
+        snapshots = dashboard_state.load_snapshots(store)
     resolution = result["resolved_selection"]
     metric_definitions = result.get("metric_definitions") or {}
     available_metrics_list = sorted(
@@ -1172,6 +1341,32 @@ def _dashboard_live(settings, store, workspace_id, tree_panel_id):
                 args=(tree_panel["id"],),
             )
 
+    objective = result.get("objective")
+    if objective:
+        st.caption(
+            "Metric objective: aggregation={aggregation}, games={games}, direction={direction}, "
+            "require_full_coverage={coverage}".format(
+                aggregation=objective.get("aggregation"),
+                games=objective.get("games"),
+                direction=objective.get("direction") or "max",
+                coverage=objective.get("require_full_coverage", False),
+            )
+        )
+    aggregation_required_metrics = sorted(
+        {
+            metric
+            for snapshot in snapshots.values()
+            for metric, metric_state in (snapshot.get("metric_status") or {}).items()
+            if metric_state.get("status") == "aggregation_required"
+        }
+    )
+    if aggregation_required_metrics:
+        st.warning(
+            "Aggregation required for multi-group metrics: "
+            + ", ".join(aggregation_required_metrics)
+            + ". Select a game/group or configure explicit aggregation."
+        )
+
     # Render layout panels
     layout = list(state.get("layout") or [])
     collapsed_branches = set()
@@ -1236,6 +1431,7 @@ def _dashboard_live(settings, store, workspace_id, tree_panel_id):
                             panel,
                             available_metrics_list,
                             metric_definitions,
+                            store=store,
                         )
                     rendered_ids.add(panel_id)
 
@@ -1642,21 +1838,7 @@ def _dashboard_page(settings, store):
     except dashboard_state.DashboardError as exc:
         st.error(exc.message)
         return
-    state_preview = dashboard_state.get_dashboard(
-        store, workspace_id, include_capabilities=False, include_inventory=True, limit=500
-    )
-    tree_panel_id = "tree"
-    if state_preview.get("ok") is not False:
-        panels = state_preview.get("panels") or []
-        lineage_panel = next(
-            (item for item in panels if item.get("kind") in {"lineage", "tree"}),
-            None,
-        )
-        if lineage_panel:
-            tree_panel_id = lineage_panel["id"]
-        elif panels:
-            tree_panel_id = panels[0]["id"]
-    _dashboard_live(settings, store, workspace_id, tree_panel_id)
+    _dashboard_live(settings, store, workspace_id)
 
 
 def main():

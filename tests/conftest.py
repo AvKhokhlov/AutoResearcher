@@ -8,10 +8,11 @@ import pytest
 import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_PACKAGE_ROOT = _REPO_ROOT / "src" / "autoresearch"
 _SPEC = importlib.util.spec_from_file_location(
     "autoresearch",
-    _REPO_ROOT / "__init__.py",
-    submodule_search_locations=[str(_REPO_ROOT)],
+    _PACKAGE_ROOT / "__init__.py",
+    submodule_search_locations=[str(_PACKAGE_ROOT)],
 )
 _PACKAGE = importlib.util.module_from_spec(_SPEC)
 sys.modules["autoresearch"] = _PACKAGE

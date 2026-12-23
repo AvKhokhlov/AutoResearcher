@@ -285,6 +285,27 @@ segments and repeated steps; `import_wandb_history` / `import_wandb` preserve sp
 paginated history. Imported histories are normalized into parquet artifacts with original event
 files/exports archived and re-imports idempotent.
 
+
+## Source layout
+
+The implementation now lives under `src/autoresearch/`:
+
+```text
+src/autoresearch/
+├── config.py, db.py, cli.py
+├── experiments_tracker/   # service, profiles, stats, artifacts, runner, worker, workspace
+├── memory/                # markdown research memory and tasks
+├── mcp/                   # MCP stdio server and profile registry
+├── dashboard/             # Streamlit app, shared JSON state, comparison view, import adapters
+└── visualisers/           # generic metric model, typed data resolver, pure Plotly builders
+```
+
+Legacy flat module imports (`autoresearch.dashboard_state`, `autoresearch.metric_model`,
+`autoresearch.service`, etc.) remain available as compatibility shims. Run
+`.venv/bin/pip install -e '.[dev]'` after pulling the src-layout change so entry points resolve
+against `src/autoresearch`. OpenCode is the chat client for research interaction unless a separate
+chat interface is explicitly added.
+
 ## Configuration inheritance
 
 When creating an experiment, configuration is resolved with this precedence:

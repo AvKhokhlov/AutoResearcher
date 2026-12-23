@@ -25,8 +25,15 @@ ar = "autoresearch.cli:main"
 autoresearch-mcp = "autoresearch.mcp_server:main"
 
 [tool.setuptools]
-packages = ["autoresearch"]
-package-dir = { "autoresearch" = "." }
+package-dir = { "" = "src" }
+packages = [
+    "autoresearch",
+    "autoresearch.experiments_tracker",
+    "autoresearch.memory",
+    "autoresearch.mcp",
+    "autoresearch.dashboard",
+    "autoresearch.visualisers",
+]
 
 [tool.ruff]
 line-length = 100

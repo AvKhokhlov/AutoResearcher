@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 
 from . import service
-from .config import load_settings
-from .db import Store, now
+from ..config import load_settings
+from ..db import Store, now
 from .runner import (
     SENSITIVE_ENV_RE,
     _parse_metrics_file,

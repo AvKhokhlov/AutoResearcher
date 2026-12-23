@@ -6,10 +6,39 @@ import struct
 import tempfile
 from pathlib import Path
 
-from . import artifacts
-from .db import Store, canonical_json, now
+from ..experiments_tracker import artifacts
+from ..db import Store, canonical_json, now
 
 IMPORT_VERSION = "1"
+
+
+def _make_crc32c_table():
+    table = []
+    polynomial = 0x82F63B78
+    for index in range(256):
+        crc = index
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ polynomial
+            else:
+                crc >>= 1
+        table.append(crc & 0xFFFFFFFF)
+    return table
+
+
+_CRC32C_TABLE = _make_crc32c_table()
+
+
+def crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = _CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def _masked_crc(data: bytes) -> int:
+    crc = crc32c(data)
+    return (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF
 
 
 def _read_varint(buffer: bytes, offset: int) -> tuple[int, int]:
@@ -64,21 +93,56 @@ def _all(fields, number):
     return [value for _, value in fields.get(number, [])]
 
 
-def _decode_tensor_scalar(tensor_bytes: bytes):
+def _parse_tensor_shape(tensor_fields) -> list[int]:
+    shape_bytes = _first(tensor_fields, 2)
+    if not shape_bytes:
+        return []
+    shape_fields = _decode_fields(shape_bytes)
+    dims = []
+    for _, dim_bytes in shape_fields.get(2, []):
+        if not isinstance(dim_bytes, bytes):
+            continue
+        dim_fields = _decode_fields(dim_bytes)
+        size = _first(dim_fields, 1, 0)
+        dims.append(int(size))
+    return dims
+
+
+def _decode_tensor(tensor_bytes: bytes) -> dict:
     fields = _decode_fields(tensor_bytes)
     dtype = _first(fields, 1, 0)
+    shape = _parse_tensor_shape(fields)
+    num_elements = 1
+    for dim in shape:
+        num_elements *= max(0, int(dim))
+    if shape and num_elements != 1:
+        return {
+            "value": None,
+            "shape": shape,
+            "dtype": dtype,
+            "reason": f"non-scalar tensor shape {shape}",
+        }
     content = _first(fields, 4)
     if content:
         if dtype == 1 and len(content) >= 4:
-            return struct.unpack_from("<f", content, 0)[0]
-        if dtype == 2 and len(content) >= 8:
-            return struct.unpack_from("<d", content, 0)[0]
-        if dtype == 3 and len(content) >= 4:
-            return struct.unpack_from("<i", content, 0)[0]
-        if dtype == 9 and len(content) >= 8:
-            return struct.unpack_from("<q", content, 0)[0]
-        if dtype == 19 and len(content) >= 2:
-            return struct.unpack_from("<e", content, 0)[0]
+            value = struct.unpack_from("<f", content, 0)[0]
+        elif dtype == 2 and len(content) >= 8:
+            value = struct.unpack_from("<d", content, 0)[0]
+        elif dtype == 3 and len(content) >= 4:
+            value = struct.unpack_from("<i", content, 0)[0]
+        elif dtype == 9 and len(content) >= 8:
+            value = struct.unpack_from("<q", content, 0)[0]
+        elif dtype == 19 and len(content) >= 2:
+            value = struct.unpack_from("<e", content, 0)[0]
+        elif dtype == 17 and len(content) >= 8:
+            value = struct.unpack_from("<Q", content, 0)[0]
+        elif dtype == 16 and len(content) >= 4:
+            value = struct.unpack_from("<I", content, 0)[0]
+        else:
+            value = None
+        if value is not None:
+            return {"value": float(value), "shape": shape, "dtype": dtype, "reason": None}
+
     def repeated_numeric(number, fmt, size):
         values = []
         for wire_type, value in fields.get(number, []):
@@ -99,34 +163,111 @@ def _decode_tensor_scalar(tensor_bytes: bytes):
         (17, "<Q", 8),
     ):
         values = repeated_numeric(number, fmt, size)
+        if len(values) > 1:
+            return {
+                "value": None,
+                "shape": shape or [len(values)],
+                "dtype": dtype,
+                "reason": f"non-scalar tensor with {len(values)} values",
+            }
         if values:
-            return float(values[0])
-    return None
+            return {"value": float(values[0]), "shape": shape, "dtype": dtype, "reason": None}
+    return {"value": None, "shape": shape, "dtype": dtype, "reason": "unsupported tensor value"}
 
 
-def _read_tfrecords(path: Path):
+def _decode_tensor_scalar(tensor_bytes: bytes):
+    return _decode_tensor(tensor_bytes).get("value")
+
+
+def _read_tfrecords(path: Path, corruption_errors: list | None = None):
     data = path.read_bytes()
     offset = 0
-    while offset + 12 <= len(data):
-        length = struct.unpack_from("<Q", data, offset)[0]
-        offset += 12
-        payload = data[offset : offset + length]
-        offset += length + 4
-        if len(payload) != length:
-            raise ValueError(f"truncated TFRecord in {path.name}")
+    record_index = 0
+    while offset < len(data):
+        if offset + 12 > len(data):
+            if corruption_errors is not None:
+                corruption_errors.append(
+                    {
+                        "file": str(path),
+                        "offset": offset,
+                        "record": record_index,
+                        "error": "truncated TFRecord header",
+                    }
+                )
+            return
+        header = data[offset : offset + 8]
+        length = struct.unpack_from("<Q", header, 0)[0]
+        expected_length_crc = struct.unpack_from("<I", data, offset + 8)[0]
+        actual_length_crc = _masked_crc(header)
+        if expected_length_crc != actual_length_crc:
+            if corruption_errors is not None:
+                corruption_errors.append(
+                    {
+                        "file": str(path),
+                        "offset": offset,
+                        "record": record_index,
+                        "error": "TFRecord length checksum mismatch",
+                    }
+                )
+            return
+        payload_start = offset + 12
+        payload_end = payload_start + length
+        if payload_end + 4 > len(data):
+            if corruption_errors is not None:
+                corruption_errors.append(
+                    {
+                        "file": str(path),
+                        "offset": offset,
+                        "record": record_index,
+                        "error": "truncated TFRecord payload",
+                    }
+                )
+            return
+        payload = data[payload_start:payload_end]
+        expected_data_crc = struct.unpack_from("<I", data, payload_end)[0]
+        if expected_data_crc != _masked_crc(payload):
+            if corruption_errors is not None:
+                corruption_errors.append(
+                    {
+                        "file": str(path),
+                        "offset": offset,
+                        "record": record_index,
+                        "error": "TFRecord payload checksum mismatch",
+                    }
+                )
+            return
+        offset = payload_end + 4
+        record_index += 1
         yield payload
 
 
-def parse_tensorboard_events(paths) -> list[dict]:
+def parse_tensorboard_events_detailed(paths) -> dict:
     if isinstance(paths, (str, Path)):
-        paths = [paths]
+        first = Path(paths).expanduser().resolve()
+        if first.is_dir():
+            paths = sorted(path for path in first.iterdir() if "tfevents" in path.name)
+        else:
+            paths = [first]
+    else:
+        path_list = []
+        for item in paths:
+            item_path = Path(item).expanduser().resolve()
+            if item_path.is_dir():
+                path_list.extend(
+                    sorted(path for path in item_path.iterdir() if "tfevents" in path.name)
+                )
+            else:
+                path_list.append(item_path)
+        paths = path_list
     observations = []
+    skipped = []
+    corruption_errors = []
     sequence = 0
     for segment, path_value in enumerate(paths):
         path = Path(path_value).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"TensorBoard event file not found: {path}")
-        for payload in _read_tfrecords(path):
+        for payload in _read_tfrecords(path, corruption_errors):
             event = _decode_fields(payload)
             wall_time = _first(event, 1)
             step = _first(event, 2, 0)
@@ -147,7 +288,24 @@ def parse_tensorboard_events(paths) -> list[dict]:
                         tensor_bytes = _first(value, 8)
                         if tensor_bytes is None:
                             continue
-                        scalar = _decode_tensor_scalar(tensor_bytes)
+                        tensor = _decode_tensor(tensor_bytes)
+                        if tensor.get("reason"):
+                            skipped.append(
+                                {
+                                    "tag": tag,
+                                    "step": int(step),
+                                    "wall_time": float(wall_time)
+                                    if wall_time is not None
+                                    else None,
+                                    "shape": tensor.get("shape"),
+                                    "dtype": tensor.get("dtype"),
+                                    "reason": tensor["reason"],
+                                    "file": path.name,
+                                    "segment": segment,
+                                }
+                            )
+                            continue
+                        scalar = tensor.get("value")
                     if scalar is None or not math.isfinite(float(scalar)):
                         continue
                     observations.append(
@@ -165,7 +323,15 @@ def parse_tensorboard_events(paths) -> list[dict]:
                         }
                     )
                     sequence += 1
-    return observations
+    return {
+        "observations": observations,
+        "skipped_tensors": skipped,
+        "corruption_errors": corruption_errors,
+    }
+
+
+def parse_tensorboard_events(paths) -> list[dict]:
+    return parse_tensorboard_events_detailed(paths)["observations"]
 
 
 def _write_parquet(rows: list[dict], columns: list[str]) -> Path:
@@ -273,7 +439,8 @@ def _publish_history(
         "imported_at": now(),
         "metadata": metadata or {},
     }
-    manifest_bytes = canonical_json(summary).encode("utf-8")
+    manifest_payload = {k: v for k, v in summary.items() if k != "imported_at"}
+    manifest_bytes = canonical_json(manifest_payload).encode("utf-8")
     manifest_artifact = artifacts.ingest_bytes(
         store,
         manifest_bytes,
@@ -292,9 +459,7 @@ def import_tensorboard(
     if isinstance(event_paths, (str, Path)):
         first = Path(event_paths).expanduser().resolve()
         if first.is_dir():
-            paths = sorted(
-                path for path in first.iterdir() if "tfevents" in path.name
-            )
+            paths = sorted(path for path in first.iterdir() if "tfevents" in path.name)
         else:
             paths = [first]
     else:
@@ -303,11 +468,7 @@ def import_tensorboard(
             item_path = Path(item).expanduser().resolve()
             if item_path.is_dir():
                 paths.extend(
-                    sorted(
-                        path
-                        for path in item_path.iterdir()
-                        if "tfevents" in path.name
-                    )
+                    sorted(path for path in item_path.iterdir() if "tfevents" in path.name)
                 )
             else:
                 paths.append(item_path)
@@ -318,7 +479,8 @@ def import_tensorboard(
         source_hash.update(path.name.encode("utf-8"))
         source_hash.update(path.read_bytes())
     source_hash_hex = source_hash.hexdigest()
-    rows = parse_tensorboard_events(paths)
+    detailed = parse_tensorboard_events_detailed(paths)
+    rows = detailed["observations"]
     for index, path in enumerate(paths):
         artifacts.attach_artifact(
             store,
@@ -327,14 +489,21 @@ def import_tensorboard(
             role="tensorboard_event",
             logical_path=f"{logical_prefix}/{index}_{path.name}",
         )
+    diagnostics = {
+        "skipped_tensors": detailed["skipped_tensors"],
+        "corruption_errors": detailed["corruption_errors"],
+    }
     result = _publish_history(
         store,
         owner_id,
         rows,
         source="tensorboard",
         source_hash=source_hash_hex,
-        metadata={"event_files": [str(path) for path in paths]},
+        metadata={"event_files": [str(path) for path in paths], **diagnostics},
     )
+    result.update(diagnostics)
+    result["excluded_tensors"] = detailed["skipped_tensors"]
+    result["corrupted"] = bool(detailed["corruption_errors"])
     return result
 
 
@@ -358,10 +527,7 @@ def _flatten_wandb_pages(pages, run_id=None, run_mapping=None):
                 else run_name
             )
             history = (
-                run_item.get("history")
-                or run_item.get("pages")
-                or run_item.get("events")
-                or []
+                run_item.get("history") or run_item.get("pages") or run_item.get("events") or []
             )
             if isinstance(history, dict):
                 history = history.get("pages") or [history]
@@ -399,6 +565,9 @@ def _flatten_wandb_pages(pages, run_id=None, run_mapping=None):
                 or page.get("data")
                 or []
             )
+            page_segment = page.get("segment", 0)
+        else:
+            page_segment = 0
         for row in page_rows:
             if not isinstance(row, dict):
                 continue
@@ -408,6 +577,7 @@ def _flatten_wandb_pages(pages, run_id=None, run_mapping=None):
                 row_run = run_mapping.get(raw_run, raw_run) if run_mapping else raw_run
             step = row.get("step", row.get("_step"))
             wall_time = row.get("wall_time", row.get("_timestamp", row.get("timestamp")))
+            row_segment = row.get("segment", page_segment)
             extra_axes = {}
             tags = []
             for key, value in row.items():
@@ -444,15 +614,25 @@ def _flatten_wandb_pages(pages, run_id=None, run_mapping=None):
                         else None,
                         "value": value,
                         "axis": "step",
-                        "segment": page_index
-                        if isinstance(page, dict) and "segment" in page
-                        else 0,
+                        "segment": row_segment,
                         "sequence": sequence,
-                        "source_file": f"page_{page_index}",
+                        "source_file": "wandb",
                         "axis_extra_json": json.dumps(extra_axes, sort_keys=True),
                     }
                 )
                 sequence += 1
+    rows.sort(
+        key=lambda item: (
+            str(item.get("run_id")),
+            str(item.get("tag")),
+            str(item.get("segment")),
+            str(item.get("step")),
+            str(item.get("value")),
+            str(item.get("sequence")),
+        )
+    )
+    for index, item in enumerate(rows):
+        item["sequence"] = index
     return rows
 
 
@@ -474,7 +654,6 @@ def import_wandb_history(
             raw_source = canonical_json(source_payload).encode("utf-8")
     except Exception:
         raw_source = canonical_json(str(source_payload)).encode("utf-8")
-    source_hash = hashlib.sha256(raw_source).hexdigest()
     artifacts.ingest_bytes(
         store,
         raw_source,
@@ -483,6 +662,7 @@ def import_wandb_history(
         role="wandb_export",
         logical_path=f"imports/{source_name}_export.json",
     )
+    source_hash = hashlib.sha256(canonical_json(rows).encode("utf-8")).hexdigest()
     return _publish_history(
         store,
         owner_id,

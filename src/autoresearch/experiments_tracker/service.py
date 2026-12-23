@@ -5,7 +5,7 @@ import uuid
 
 from . import artifacts
 from . import profiles as profiles_api
-from .db import (
+from ..db import (
     Store,
     canonical_json,
     content_hash,
@@ -181,8 +181,7 @@ def _model_was_replaced(base, values: list) -> bool:
     base_id = _model_identity(base) if isinstance(base, dict) else _MISSING
     if base_id is _MISSING:
         return any(
-            isinstance(value, dict) and _model_identity(value) is not _MISSING
-            for value in values
+            isinstance(value, dict) and _model_identity(value) is not _MISSING for value in values
         )
     for value in values:
         if not isinstance(value, dict):
@@ -193,9 +192,7 @@ def _model_was_replaced(base, values: list) -> bool:
     return False
 
 
-def _resolve_atomic(
-    base, values: list, path: list[str], overrides: dict, conflicts: list[str]
-):
+def _resolve_atomic(base, values: list, path: list[str], overrides: dict, conflicts: list[str]):
     changes: list = []
     for value in values:
         if _same_value(value, base):
@@ -231,9 +228,7 @@ def _resolve_three_way(base, values: list, path, overrides, conflicts):
                 value.get(key, _MISSING) if isinstance(value, dict) else _MISSING
                 for value in values
             ]
-            child = _resolve_three_way(
-                child_base, child_values, path + [key], overrides, conflicts
-            )
+            child = _resolve_three_way(child_base, child_values, path + [key], overrides, conflicts)
             if child is not _MISSING:
                 result[key] = child
         return result
@@ -291,8 +286,7 @@ def _nearest_common_ancestor_config(store: Store, parent_ids: list[str]) -> dict
     if not common:
         return None
     scored = sorted(
-        (sum(depths[node_id] for depths in depths_per_parent), node_id)
-        for node_id in common
+        (sum(depths[node_id] for depths in depths_per_parent), node_id) for node_id in common
     )
     best_score = scored[0][0]
     nearest = [node_id for score, node_id in scored if score == best_score]
@@ -321,9 +315,7 @@ def create_experiment(
 ) -> dict:
     validate_id(experiment_id, "experiment id")
     uid = _experiment_uid(store, experiment_id)
-    if store.read(
-        "MATCH (e:Experiment {uid: $uid}) RETURN e.uid LIMIT 1", uid=uid
-    ):
+    if store.read("MATCH (e:Experiment {uid: $uid}) RETURN e.uid LIMIT 1", uid=uid):
         raise ValueError(f"Experiment already exists: {experiment_id}")
     parents = list(dict.fromkeys(parents or []))
     profiles = list(dict.fromkeys(profiles or []))
@@ -344,9 +336,7 @@ def create_experiment(
 
     profile_merged, profile_conflicts = _merge_sources(profile_configs, overrides)
     base_config = _nearest_common_ancestor_config(store, parents)
-    parent_merged, parent_conflicts = _merge_sources(
-        parent_configs, overrides, base=base_config
-    )
+    parent_merged, parent_conflicts = _merge_sources(parent_configs, overrides, base=base_config)
     conflicts = sorted(set(profile_conflicts + parent_conflicts))
     if conflicts:
         raise ValueError(
@@ -454,9 +444,7 @@ def create_experiment(
             )
             matched = rows[0]["matched"] if rows else 0
             if matched != len(parents):
-                raise ValueError(
-                    f"Missing parent reference for experiment {experiment_id}"
-                )
+                raise ValueError(f"Missing parent reference for experiment {experiment_id}")
         if profile_refs:
             rows = store.write(
                 """
@@ -472,9 +460,7 @@ def create_experiment(
             )
             matched = rows[0]["matched"] if rows else 0
             if matched != len(profile_refs):
-                raise ValueError(
-                    f"Missing profile reference for experiment {experiment_id}"
-                )
+                raise ValueError(f"Missing profile reference for experiment {experiment_id}")
         artifacts.ingest_bytes(
             store,
             canonical_json(resolved).encode("utf-8"),
@@ -539,7 +525,7 @@ def search_experiments(
     filters = filters or {}
     params: dict = {
         "project": store.settings.project,
-        "limit": max(1, min(int(limit), 500)),
+        "limit": max(1, int(limit)),
     }
     clauses = ["e.project = $project"]
     allowed = {
@@ -717,9 +703,7 @@ def create_run(
         if request_id and existing_by_uid[0]["r"].get("request_id") == request_id:
             return get_run(store, run_id)
         raise ValueError(f"Run already exists: {run_id}")
-    started = started_at if started_at is not None else (
-        None if status == "pending" else now()
-    )
+    started = started_at if started_at is not None else (None if status == "pending" else now())
     try:
         with store.transaction() as tx:
             store.write(
@@ -769,9 +753,7 @@ def create_run(
             )
             matched = rows[0] if rows else {}
             if matched.get("matched_owner") != 1 or matched.get("matched_run") != 1:
-                raise ValueError(
-                    f"Cannot link run {run_id} to missing experiment {experiment_id}"
-                )
+                raise ValueError(f"Cannot link run {run_id} to missing experiment {experiment_id}")
     except Exception:
         if request_id:
             existing = get_run_by_request_id(store, request_id)
@@ -975,9 +957,7 @@ def add_result(
             raise ValueError("measurement_id must be a non-empty string")
     _require_run(store, run_id)
     if measurement_id is not None:
-        digest = hashlib.sha256(
-            f"{run_id}:{measurement_id}".encode("utf-8")
-        ).hexdigest()
+        digest = hashlib.sha256(f"{run_id}:{measurement_id}".encode("utf-8")).hexdigest()
         result_id = "res_" + digest[:12]
         uid = _uid(store, result_id)
         existing = store.read(
@@ -1029,9 +1009,7 @@ def add_result(
             metric_props=metric_props,
             now=now(),
         )
-        rows = store.read(
-            "MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid
-        )
+        rows = store.read("MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid)
         return _decode_result(rows[0]["s"])
     result_id = "res_" + uuid.uuid4().hex[:8]
     metric_props = {}
@@ -1063,15 +1041,11 @@ def add_result(
         metric_props=metric_props,
         now=now(),
     )
-    rows = store.read(
-        "MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid
-    )
+    rows = store.read("MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid)
     return _decode_result(rows[0]["s"])
 
 
-def get_results(
-    store: Store, experiment_id: str, include_descendants: bool = False
-) -> list[dict]:
+def get_results(store: Store, experiment_id: str, include_descendants: bool = False) -> list[dict]:
     _require_experiment(store, experiment_id)
     uid = _experiment_uid(store, experiment_id)
     project = store.settings.project

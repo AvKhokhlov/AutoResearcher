@@ -1,5 +1,5 @@
-from . import metric_model
-from .dashboard_state import resolve_experiment_field
+from ..visualisers import metrics as metric_model
+from .state import resolve_experiment_field
 
 
 MISSING_MARKER = "missing"
@@ -22,14 +22,14 @@ def format_metric_value(value, definition: dict | None = None) -> str:
         return MISSING_MARKER
     definition = definition or {}
     unit = definition.get("unit")
+    scale = str(definition.get("scale") or "").lower()
     text = _format_number(value)
-    if unit in {"pp", "percentage_points", "percent", "%"}:
-        if (
-            definition.get("name", "").lower().find("accuracy") >= 0
-            or "rate" in definition.get("name", "").lower()
-        ):
-            return f"{text}%"
+    if unit in {"%", "percent"}:
+        return f"{text}%"
+    if unit in {"pp", "percentage_points"}:
         return f"{text} {unit}"
+    if not unit and scale in {"percent", "percentage"}:
+        return f"{text}%"
     if unit:
         return f"{text} {unit}"
     return text
@@ -200,6 +200,42 @@ def evaluate_node_fields(
     entries = []
     for field in fields:
         current = resolve_experiment_field(snapshot, field)
+        if field.startswith("metrics."):
+            metric_name = field[len("metrics.") :]
+            metric_state = (snapshot.get("metric_status") or {}).get(metric_name) or {}
+            if metric_state.get("status") == "aggregation_required":
+                entries.append(
+                    {
+                        "field": field,
+                        "current": None,
+                        "reference": None,
+                        "delta": None,
+                        "relative_change": None,
+                        "status": "aggregation_required",
+                        "reason": "Select a game/group or explicit aggregation",
+                        "value_text": "aggregation required",
+                        "formatted_delta": None,
+                        "groups": metric_state.get("groups"),
+                        "contributing_run_ids": metric_state.get("contributing_run_ids"),
+                    }
+                )
+                continue
+            if metric_state.get("status") == "coverage_incomplete":
+                entries.append(
+                    {
+                        "field": field,
+                        "current": None,
+                        "reference": None,
+                        "delta": None,
+                        "relative_change": None,
+                        "status": "coverage_incomplete",
+                        "reason": "Required groups are missing",
+                        "value_text": "coverage incomplete",
+                        "formatted_delta": None,
+                        "coverage": metric_state.get("coverage"),
+                    }
+                )
+                continue
         if reference.get("status") == "choose_parent":
             entries.append(
                 {

@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -9,9 +10,9 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
-from . import service, stats
-from .db import Store, canonical_json, content_hash, now
-from .metric_model import (
+from ..experiments_tracker import stats
+from ..db import Store, canonical_json, content_hash, now
+from ..visualisers.metrics import (
     check_visualizer_compatibility,
     metric_definition_from_state,
     visualizer_capabilities,
@@ -114,20 +115,36 @@ def _live_dir(settings) -> Path:
     return settings.root / "dashboards" / "live"
 
 
+def _workspace_dir(settings, workspace_id: str) -> Path:
+    return _live_dir(settings) / validate_workspace_id(workspace_id)
+
+
 def _saved_dir(settings) -> Path:
     return settings.root / "dashboards" / "saved"
 
 
 def _live_path(settings, workspace_id: str) -> Path:
-    return _live_dir(settings) / f"{validate_workspace_id(workspace_id)}.json"
+    return _workspace_dir(settings, workspace_id) / "state.json"
 
 
 def _lock_path(settings, workspace_id: str) -> Path:
-    return _live_dir(settings) / f"{validate_workspace_id(workspace_id)}.lock"
+    return _workspace_dir(settings, workspace_id) / "lock"
 
 
 def _previous_path(settings, workspace_id: str) -> Path:
+    return _workspace_dir(settings, workspace_id) / "previous.json"
+
+
+def _legacy_live_path(settings, workspace_id: str) -> Path:
+    return _live_dir(settings) / f"{validate_workspace_id(workspace_id)}.json"
+
+
+def _legacy_previous_path(settings, workspace_id: str) -> Path:
     return _live_dir(settings) / f"{validate_workspace_id(workspace_id)}.previous.json"
+
+
+def _saved_lock_path(settings, name: str) -> Path:
+    return _saved_dir(settings) / ".locks" / f"{_safe_id(name, 'saved view name')}.lock"
 
 
 def _saved_path(settings, name: str) -> Path:
@@ -302,6 +319,17 @@ def _validate_panel(panel: dict, index: int, available_metrics: set | None) -> N
             raise DashboardError("invalid_panel", "Radar bounds must be a list or mapping")
     if panel.get("direction") is not None and panel.get("direction") not in {"max", "min"}:
         raise DashboardError("invalid_panel", "Panel direction must be 'max' or 'min'")
+    if panel.get("aggregation") not in (None, "mean", "pooled", "macro_mean"):
+        raise DashboardError("invalid_panel", "Panel aggregation is not supported")
+    if panel.get("games") is not None and (
+        not isinstance(panel["games"], list)
+        or any(not isinstance(item, str) for item in panel["games"])
+    ):
+        raise DashboardError("invalid_panel", "Panel games must be a list of strings")
+    if panel.get("require_full_coverage") is not None and not isinstance(
+        panel["require_full_coverage"], bool
+    ):
+        raise DashboardError("invalid_panel", "require_full_coverage must be boolean")
 
 
 def _validate_metric_reference(
@@ -496,38 +524,254 @@ def validate_state(
     return state
 
 
-def load_snapshots(store: Store) -> dict:
-    experiments = service.search_experiments(store, limit=500)
+def data_revision(store: Store) -> str:
+    rows = store.read(
+        """
+        MATCH (n)
+        WHERE n.project = $project
+          AND any(label IN labels(n) WHERE label IN ['Experiment', 'Run', 'Result', 'Artifact'])
+        RETURN count(n) AS count,
+               max(coalesce(n.updated_at, n.created_at)) AS latest
+        """,
+        project=store.settings.project,
+    )
+    if not rows:
+        return "0:"
+    row = rows[0]
+    return f"{row.get('count', 0)}:{row.get('latest') or ''}"
+
+
+def resolve_state_objective(state: dict, panel_id: str | None = None) -> dict | None:
+    panels = state.get("panels") or []
+    if panel_id is not None:
+        panel = next((item for item in panels if item.get("id") == panel_id), None)
+        if panel and panel.get("aggregation") is not None:
+            return {
+                "aggregation": panel.get("aggregation"),
+                "games": panel.get("games"),
+                "direction": panel.get("direction") or "max",
+                "require_full_coverage": bool(panel.get("require_full_coverage", False)),
+                "game": panel.get("game"),
+                "dataset": panel.get("dataset"),
+                "split": panel.get("split"),
+            }
+    state_objective = state.get("objective")
+    if isinstance(state_objective, dict) and state_objective.get("aggregation") is not None:
+        return state_objective
+    for panel in panels:
+        if panel.get("aggregation") is not None:
+            return {
+                "aggregation": panel.get("aggregation"),
+                "games": panel.get("games"),
+                "direction": panel.get("direction") or "max",
+                "require_full_coverage": bool(panel.get("require_full_coverage", False)),
+                "game": panel.get("game"),
+                "dataset": panel.get("dataset"),
+                "split": panel.get("split"),
+            }
+    return None
+
+
+def load_snapshots(
+    store: Store,
+    *,
+    objective: dict | None = None,
+    page_size: int = 500,
+) -> dict:
+    project = store.settings.project
+    experiments = []
+    skip = 0
+    while True:
+        rows = store.read(
+            """
+            MATCH (e:Experiment {project: $project})
+            OPTIONAL MATCH (e)-[:DERIVED_FROM]->(p:Experiment {project: $project})
+            RETURN properties(e) AS e, collect(DISTINCT p.id) AS parents
+            ORDER BY e.id SKIP $skip LIMIT $limit
+            """,
+            project=project,
+            skip=skip,
+            limit=page_size,
+        )
+        if not rows:
+            break
+        experiments.extend(rows)
+        if len(rows) < page_size:
+            break
+        skip += page_size
     rows = stats._result_rows(store, include_invalid=False)
-    values: dict[str, dict[str, list[float]]] = {}
+    observations: dict[str, dict[str, list[dict]]] = {}
     for row in rows:
         try:
             metrics = json.loads(row["s"].get("metrics_json") or "{}")
         except json.JSONDecodeError:
             continue
+        group_key = tuple(row.get(field) for field in ("dataset", "split", "game"))
         for key, value in metrics.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
             numeric = float(value)
             if not math.isfinite(numeric):
                 continue
-            values.setdefault(row["experiment_id"], {}).setdefault(key, []).append(numeric)
+            observations.setdefault(row["experiment_id"], {}).setdefault(key, []).append(
+                {
+                    "value": numeric,
+                    "run_id": row.get("run_id"),
+                    "seed": row.get("run_seed"),
+                    "group_key": group_key,
+                    "episode": row.get("episode"),
+                    "measurement_id": row.get("measurement_id"),
+                    "source_digest": row.get("source_digest"),
+                }
+            )
     snapshots = {}
-    for experiment in experiments:
-        experiment_id = experiment["id"]
-        full = service.get_experiment(store, experiment_id)
-        metric_means = {
-            name: sum(items) / len(items)
-            for name, items in values.get(experiment_id, {}).items()
-            if items
-        }
+    experiment_ids = [row["e"].get("id") for row in experiments if row["e"].get("id")]
+    all_metrics = sorted({metric for exp_obs in observations.values() for metric in exp_obs})
+    objective_rows: dict[str, dict[str, dict]] = {}
+    if objective is not None and objective.get("aggregation") is not None:
+        for metric in all_metrics:
+            selection = stats.select_experiment_scores(
+                store,
+                metric=metric,
+                experiment_ids=experiment_ids,
+                aggregation=objective.get("aggregation"),
+                games=objective.get("games"),
+                direction=objective.get("direction") or "max",
+                require_full_coverage=bool(objective.get("require_full_coverage", False)),
+                dataset=objective.get("dataset"),
+                split=objective.get("split"),
+                game=objective.get("game"),
+            )
+            objective_rows[metric] = {
+                item["experiment_id"]: item for item in selection.get("ranking") or []
+            }
+            if selection.get("aggregation_required"):
+                objective_rows[metric] = {}
+    children_map: dict[str, list[str]] = {}
+    for row in experiments:
+        props = row["e"]
+        experiment_id = props.get("id")
+        for parent in row.get("parents") or []:
+            if parent:
+                children_map.setdefault(parent, []).append(experiment_id)
+    for row in experiments:
+        props = row["e"]
+        experiment_id = props.get("id")
+        config = {}
+        try:
+            config = json.loads(props.get("config_json") or "{}")
+        except json.JSONDecodeError:
+            config = {}
+        model_means = {}
+        metric_status = {}
+        metric_coverage = {}
+        exp_observations = observations.get(experiment_id, {})
+        if objective is not None and objective.get("aggregation") is not None:
+            for metric in all_metrics:
+                selected_row = objective_rows.get(metric, {}).get(experiment_id)
+                if selected_row is not None and selected_row.get("score") is not None:
+                    model_means[metric] = selected_row["score"]
+                    metric_status[metric] = {
+                        "status": "ok",
+                        "aggregation": selected_row.get("aggregation"),
+                        "direction": selected_row.get("direction"),
+                        "contributing_run_ids": selected_row.get("contributing_run_ids"),
+                        "source_digest": selected_row.get("source_digest"),
+                        "source_digests": selected_row.get("source_digests"),
+                    }
+                    metric_coverage[metric] = selected_row.get("coverage")
+                else:
+                    model_means[metric] = None
+                    coverage = selected_row.get("coverage") if selected_row else None
+                    if coverage is None and exp_observations.get(metric):
+                        groups = sorted(
+                            {str(item["group_key"]) for item in exp_observations[metric]}
+                        )
+                        coverage = {
+                            "groups_present": [],
+                            "groups_missing": groups,
+                            "complete": False,
+                            "groups": groups,
+                        }
+                    metric_status[metric] = {
+                        "status": (
+                            "coverage_incomplete"
+                            if coverage and not coverage.get("complete", True)
+                            else "missing"
+                        ),
+                        "aggregation": objective.get("aggregation"),
+                        "coverage": coverage,
+                    }
+                    metric_coverage[metric] = coverage
+        else:
+            for metric, metric_obs in exp_observations.items():
+                group_keys = sorted({item["group_key"] for item in metric_obs})
+                if len(group_keys) > 1:
+                    model_means[metric] = None
+                    metric_status[metric] = {
+                        "status": "aggregation_required",
+                        "groups": [
+                            dict(zip(("dataset", "split", "game"), key)) for key in group_keys
+                        ],
+                        "observations": len(metric_obs),
+                        "contributing_run_ids": sorted(
+                            {item["run_id"] for item in metric_obs if item["run_id"] is not None}
+                        ),
+                    }
+                    metric_coverage[metric] = {
+                        "groups_present": [],
+                        "groups_missing": [
+                            "|".join(f"x={value}" for value in key) for key in group_keys
+                        ],
+                        "complete": False,
+                    }
+                else:
+                    values = [item["value"] for item in metric_obs]
+                    model_means[metric] = sum(values) / len(values)
+                    metric_status[metric] = {
+                        "status": "ok",
+                        "aggregation": "mean",
+                        "groups": len(group_keys),
+                        "observations": len(values),
+                        "contributing_run_ids": sorted(
+                            {item["run_id"] for item in metric_obs if item["run_id"] is not None}
+                        ),
+                    }
+                    metric_coverage[metric] = {
+                        "groups_present": [
+                            "|".join(f"x={value}" for value in key) for key in group_keys
+                        ],
+                        "groups_missing": [],
+                        "complete": True,
+                    }
         snapshots[experiment_id] = {
-            **full,
             "id": experiment_id,
-            "parents": list(full.get("parents") or []),
-            "children": list(full.get("children") or []),
-            "config": full.get("config") or {},
-            "metrics": metric_means,
+            "name": props.get("name"),
+            "description": props.get("description"),
+            "theme": props.get("theme"),
+            "status": props.get("status"),
+            "hypothesis": props.get("hypothesis"),
+            "motivation": props.get("motivation"),
+            "observations": props.get("observations"),
+            "conclusion": props.get("conclusion"),
+            "limitations": props.get("limitations"),
+            "next_steps": props.get("next_steps"),
+            "model_name": props.get("model_name"),
+            "model_type": props.get("model_type"),
+            "quantization": props.get("quantization"),
+            "algorithm": props.get("algorithm"),
+            "config_hash": props.get("config_hash"),
+            "created_at": props.get("created_at"),
+            "updated_at": props.get("updated_at"),
+            "workspace_id": props.get("workspace_id"),
+            "parents": sorted(parent for parent in row.get("parents") or [] if parent),
+            "children": sorted(children_map.get(experiment_id, [])),
+            "config": config,
+            "metrics": model_means,
+            "metric_observations": exp_observations,
+            "metric_status": metric_status,
+            "metric_coverage": metric_coverage,
+            "objective": objective,
         }
     return snapshots
 
@@ -676,12 +920,11 @@ def _read_previous_state(settings, workspace_id: str) -> dict | None:
 
 
 @contextmanager
-def _lease_lock(settings, workspace_id: str, timeout: float | None = None):
+def _lease_file_lock(lock_file: Path, timeout: float | None = None):
     if timeout is None:
         timeout = float(os.environ.get("AUTORESEARCH_DASHBOARD_LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT))
     else:
         timeout = float(timeout)
-    lock_file = _lock_path(settings, workspace_id)
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_file.open("a+", encoding="utf-8")
     deadline = time.monotonic() + timeout
@@ -696,8 +939,8 @@ def _lease_lock(settings, workspace_id: str, timeout: float | None = None):
                 if time.monotonic() >= deadline:
                     raise DashboardError(
                         "lock_timeout",
-                        f"Could not acquire dashboard lock for {workspace_id!r} within {timeout}s",
-                        {"workspace_id": workspace_id, "timeout": timeout},
+                        f"Could not acquire dashboard lock {lock_file.name!r} within {timeout}s",
+                        {"lock": str(lock_file), "timeout": timeout},
                     )
                 time.sleep(0.02)
         yield
@@ -709,6 +952,12 @@ def _lease_lock(settings, workspace_id: str, timeout: float | None = None):
                 handle.close()
         else:
             handle.close()
+
+
+@contextmanager
+def _lease_lock(settings, workspace_id: str, timeout: float | None = None):
+    with _lease_file_lock(_lock_path(settings, workspace_id), timeout=timeout):
+        yield
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -775,34 +1024,73 @@ def _write_state_atomic(settings, workspace_id: str, state: dict, old_text: str 
                 pass
 
 
+def _migrate_legacy_locked(settings, workspace_id: str) -> dict | None:
+    legacy_live = _legacy_live_path(settings, workspace_id)
+    if not legacy_live.exists():
+        return None
+    try:
+        text = legacy_live.read_text(encoding="utf-8")
+        state = _parse_json_text(text, legacy_live)
+        validate_state(state, settings.project, workspace_id)
+    except DashboardError:
+        return None
+    if state.get("workspace_id") != workspace_id or state.get("project_id") != settings.project:
+        return None
+    live = _live_path(settings, workspace_id)
+    _atomic_write_bytes(live, text.encode("utf-8"))
+    legacy_previous = _legacy_previous_path(settings, workspace_id)
+    if legacy_previous.exists():
+        try:
+            previous_text = legacy_previous.read_text(encoding="utf-8")
+            previous_state = _parse_json_text(previous_text, legacy_previous)
+            if (
+                previous_state.get("workspace_id") == workspace_id
+                and previous_state.get("project_id") == settings.project
+            ):
+                _atomic_write_bytes(
+                    _previous_path(settings, workspace_id), previous_text.encode("utf-8")
+                )
+        except DashboardError:
+            pass
+    return state
+
+
+def _initialize_locked(settings, workspace_id: str, state: dict | None = None) -> dict:
+    live = _live_path(settings, workspace_id)
+    if live.exists():
+        return _read_state_file(settings, workspace_id)
+    migrated = _migrate_legacy_locked(settings, workspace_id)
+    if migrated is not None:
+        return migrated
+    initial = (
+        state if state is not None else default_workspace_state(settings.project, workspace_id)
+    )
+    initial = deepcopy(initial)
+    initial.setdefault("schema_version", SCHEMA_VERSION)
+    initial.setdefault("project_id", settings.project)
+    initial["workspace_id"] = workspace_id
+    initial.setdefault("generation", str(uuid.uuid4()))
+    initial.setdefault("revision", 0)
+    initial.setdefault("updated_at", now())
+    initial.setdefault("updated_by", "initialize")
+    validate_state(initial, settings.project, workspace_id)
+    _atomic_write_bytes(live, _state_bytes(initial))
+    return initial
+
+
 def initialize(
     settings, workspace_id: str = DEFAULT_WORKSPACE, *, state: dict | None = None
 ) -> dict:
     workspace_id = validate_workspace_id(workspace_id)
     with _lease_lock(settings, workspace_id):
-        live = _live_path(settings, workspace_id)
-        if live.exists():
-            return _read_state_file(settings, workspace_id)
-        previous = _previous_path(settings, workspace_id)
-        if previous.exists():
-            previous_state = _read_previous_state(settings, workspace_id)
-            if previous_state is not None:
-                live.write_bytes(_state_bytes(previous_state))
-                return previous_state
-        initial = (
-            state if state is not None else default_workspace_state(settings.project, workspace_id)
-        )
-        initial = deepcopy(initial)
-        initial.setdefault("schema_version", SCHEMA_VERSION)
-        initial.setdefault("project_id", settings.project)
-        initial["workspace_id"] = workspace_id
-        initial.setdefault("generation", str(uuid.uuid4()))
-        initial.setdefault("revision", 0)
-        initial.setdefault("updated_at", now())
-        initial.setdefault("updated_by", "initialize")
-        validate_state(initial, settings.project, workspace_id)
-        _atomic_write_bytes(live, _state_bytes(initial))
-        return initial
+        return _initialize_locked(settings, workspace_id, state=state)
+
+
+def _ensure_live_locked(settings, workspace_id: str) -> dict:
+    live = _live_path(settings, workspace_id)
+    if live.exists():
+        return _read_state_file(settings, workspace_id)
+    return _initialize_locked(settings, workspace_id)
 
 
 def read_state(
@@ -811,6 +1099,7 @@ def read_state(
     *,
     create: bool = True,
     store: Store | None = None,
+    snapshots: dict | None = None,
 ) -> dict:
     workspace_id = validate_workspace_id(workspace_id)
     live = _live_path(settings, workspace_id)
@@ -820,7 +1109,8 @@ def read_state(
         raise DashboardError("missing_state", f"Dashboard state not found: {live}")
     text = live.read_text(encoding="utf-8")
     state = _parse_json_text(text, live)
-    snapshots = load_snapshots(store) if store is not None else None
+    if snapshots is None and store is not None:
+        snapshots = load_snapshots(store)
     known_ids = set(snapshots) if snapshots is not None else None
     metrics_set = (
         available_metrics(store, snapshots)
@@ -1074,20 +1364,20 @@ def update_dashboard(
     expected_fingerprint = expected_cohort_fingerprint or cohort_fingerprint
     with _lease_lock(settings, workspace_id, timeout=lock_timeout):
         live = _live_path(settings, workspace_id)
-        if not live.exists():
-            initialize(settings, workspace_id)
+        state = _ensure_live_locked(settings, workspace_id)
         old_text = live.read_text(encoding="utf-8")
-        state = _parse_json_text(old_text, live)
         snapshots = load_snapshots(store) if store is not None else None
         known_ids = set(snapshots) if snapshots is not None else None
         metrics_set = _metrics_validation_set(store, state, snapshots)
-        validate_state(
-            state,
-            settings.project,
-            workspace_id,
-            available_metrics=metrics_set,
-            known_ids=known_ids,
-        )
+        if expected_generation is None or expected_revision is None:
+            raise DashboardError(
+                "missing_state",
+                "A committed dashboard version is required for this write",
+                {
+                    "current_generation": state["generation"],
+                    "current_revision": state["revision"],
+                },
+            )
         if expected_generation != state["generation"] or expected_revision != state["revision"]:
             raise DashboardError(
                 "revision_conflict",
@@ -1206,11 +1496,18 @@ def get_dashboard(
     offset: int = 0,
     limit: int = 100,
     store: Store | None = None,
+    snapshots: dict | None = None,
 ) -> dict:
     settings, store = _settings_and_store(target, store)
     workspace_id = validate_workspace_id(workspace_id)
     try:
-        state = read_state(settings, workspace_id, create=True, store=store)
+        state = read_state(
+            settings,
+            workspace_id,
+            create=True,
+            store=store,
+            snapshots=snapshots,
+        )
         warnings = []
     except DashboardError as exc:
         if exc.code == "malformed_state":
@@ -1231,7 +1528,8 @@ def get_dashboard(
                 ],
             }
         raise
-    snapshots = load_snapshots(store) if store is not None else {}
+    if snapshots is None:
+        snapshots = load_snapshots(store) if store is not None else {}
     resolution = resolve_selection(state, snapshots)
     metric_set = (
         available_metrics(store, snapshots)
@@ -1245,6 +1543,7 @@ def get_dashboard(
         "resolved_selection": resolution,
         "resolved_ids": resolution["ids"],
         "cohort_fingerprint": resolution["cohort_fingerprint"],
+        "objective": resolve_state_objective(state),
         "warnings": warnings,
     }
     if include_capabilities:
@@ -1282,6 +1581,8 @@ def get_dashboard(
                         "parents": snapshot.get("parents") or [],
                         "config": snapshot.get("config") or {},
                         "metrics": snapshot.get("metrics") or {},
+                        "metric_status": snapshot.get("metric_status") or {},
+                        "metric_coverage": snapshot.get("metric_coverage") or {},
                     }
                 )
         result["selected_experiments"] = selected_experiments
@@ -1337,7 +1638,16 @@ def manage_dashboard(
         safe_name = _safe_id(name, "saved view name")
         saved_path = _saved_path(settings, safe_name)
         with _lease_lock(settings, workspace_id, timeout=lock_timeout):
-            state = read_state(settings, workspace_id, create=True, store=store)
+            state = _ensure_live_locked(settings, workspace_id)
+            if expected_generation is None or expected_revision is None:
+                raise DashboardError(
+                    "missing_state",
+                    "A committed dashboard version is required before saving",
+                    {
+                        "current_generation": state["generation"],
+                        "current_revision": state["revision"],
+                    },
+                )
             if expected_generation != state["generation"] or expected_revision != state["revision"]:
                 raise DashboardError(
                     "revision_conflict",
@@ -1346,12 +1656,6 @@ def manage_dashboard(
                         "current_generation": state["generation"],
                         "current_revision": state["revision"],
                     },
-                )
-            if saved_path.exists():
-                raise DashboardError(
-                    "name_exists",
-                    f"Saved dashboard view already exists: {safe_name!r}",
-                    {"name": safe_name},
                 )
             snapshots = load_snapshots(store) if store is not None else None
             validate_state(
@@ -1371,8 +1675,15 @@ def manage_dashboard(
                 "saved_from_revision": state["revision"],
                 **_state_view_from_saved(state),
             }
-            saved_path.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_bytes(saved_path, _state_bytes(saved_doc))
+            with _lease_file_lock(_saved_lock_path(settings, safe_name), timeout=lock_timeout):
+                if saved_path.exists():
+                    raise DashboardError(
+                        "name_exists",
+                        f"Saved dashboard view already exists: {safe_name!r}",
+                        {"name": safe_name},
+                    )
+                saved_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(saved_path, _state_bytes(saved_doc))
         return {
             "ok": True,
             "action": "save",
@@ -1397,10 +1708,17 @@ def manage_dashboard(
             )
         with _lease_lock(settings, workspace_id, timeout=lock_timeout):
             live = _live_path(settings, workspace_id)
-            if not live.exists():
-                initialize(settings, workspace_id)
+            current = _ensure_live_locked(settings, workspace_id)
             old_text = live.read_text(encoding="utf-8")
-            current = _parse_json_text(old_text, live)
+            if expected_generation is None or expected_revision is None:
+                raise DashboardError(
+                    "missing_state",
+                    "A committed dashboard version is required before loading",
+                    {
+                        "current_generation": current["generation"],
+                        "current_revision": current["revision"],
+                    },
+                )
             if expected_generation != current.get("generation") or expected_revision != current.get(
                 "revision"
             ):
@@ -1443,11 +1761,13 @@ def manage_dashboard(
             raise DashboardError("invalid_identifier", "delete requires a name")
         safe_name = _safe_id(name, "saved view name")
         saved_path = _saved_path(settings, safe_name)
-        if not saved_path.exists():
-            raise DashboardError(
-                "saved_view_missing", f"Saved dashboard view not found: {safe_name!r}"
-            )
-        saved_path.unlink()
+        with _lease_file_lock(_saved_lock_path(settings, safe_name), timeout=lock_timeout):
+            if not saved_path.exists():
+                raise DashboardError(
+                    "saved_view_missing",
+                    f"Saved dashboard view not found: {safe_name!r}",
+                )
+            saved_path.unlink()
         return {"ok": True, "action": "delete", "name": safe_name}
     raise DashboardError("invalid_operation", f"Unknown dashboard action: {action!r}")
 
@@ -1458,25 +1778,51 @@ def recover_dashboard(
     *,
     lock_timeout: float | None = None,
     store: Store | None = None,
+    expected_generation: str | None = None,
+    observed_damage_sha256: str | None = None,
 ) -> dict:
     settings, _ = _settings_and_store(target, store)
     workspace_id = validate_workspace_id(workspace_id)
     previous_path = _previous_path(settings, workspace_id)
     with _lease_lock(settings, workspace_id, timeout=lock_timeout):
+        live = _live_path(settings, workspace_id)
+        damaged_bytes = None
+        if live.exists():
+            live_bytes = live.read_bytes()
+            try:
+                existing_text = live_bytes.decode("utf-8")
+                existing_state = _parse_json_text(existing_text, live)
+                validate_state(existing_state, settings.project, workspace_id)
+            except (UnicodeDecodeError, DashboardError):
+                existing_state = None
+                damaged_bytes = live_bytes
+            if existing_state is not None:
+                raise DashboardError(
+                    "workspace_healthy",
+                    "Dashboard workspace is healthy; refusing stale recovery",
+                    {"workspace_id": workspace_id},
+                )
+            if (
+                observed_damage_sha256 is not None
+                and hashlib.sha256(damaged_bytes).hexdigest() != observed_damage_sha256
+            ):
+                raise DashboardError(
+                    "recovery_stale",
+                    "Observed dashboard damage changed before recovery",
+                    {"workspace_id": workspace_id},
+                )
         if not previous_path.exists():
             raise DashboardError("recovery_unavailable", "No previous dashboard copy is available")
         previous_text = previous_path.read_text(encoding="utf-8")
         previous = _parse_json_text(previous_text, previous_path)
         validate_state(previous, settings.project, workspace_id)
-        live = _live_path(settings, workspace_id)
         damaged_path = None
-        if live.exists():
-            try:
-                live_bytes = live.read_bytes()
-            except OSError:
-                live_bytes = b""
-            damaged_path = live.with_name(f"{live.stem}.damaged-{uuid.uuid4().hex[:8]}.json")
-            damaged_path.write_bytes(live_bytes)
+        if damaged_bytes is not None:
+            damaged_dir = _workspace_dir(settings, workspace_id) / "damaged"
+            damaged_dir.mkdir(parents=True, exist_ok=True)
+            safe_time = now().replace(":", "-")
+            damaged_path = damaged_dir / f"{safe_time}-{uuid.uuid4().hex[:8]}.json"
+            damaged_path.write_bytes(damaged_bytes)
         recovered = deepcopy(previous)
         recovered["generation"] = str(uuid.uuid4())
         recovered["updated_at"] = now()

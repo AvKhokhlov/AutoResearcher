@@ -35,7 +35,7 @@ RESEARCH_TOOLS = {
 
 
 def _server_params(profile: str | None):
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[2] / "src" / "autoresearch"
     bootstrap = (
         "import importlib.util, sys\n"
         "from pathlib import Path\n"

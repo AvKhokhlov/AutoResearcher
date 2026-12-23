@@ -2,8 +2,9 @@ import json
 import math
 import statistics
 
-from . import memory, service
-from .db import Store, now
+from .. import memory
+from . import service
+from ..db import Store, now
 
 GROUP_FIELDS = ("dataset", "split", "game")
 DEFAULT_RUN_STATUSES = frozenset({"completed"})

@@ -6,7 +6,8 @@ import sys
 import time
 from pathlib import Path
 
-from . import memory, profiles, runner, workspace
+from . import memory
+from .experiments_tracker import profiles, runner, workspace
 from .config import Settings, load_settings
 from .db import Store
 
@@ -23,7 +24,7 @@ def _repo_root() -> Path:
     if configured:
         return Path(configured).expanduser().resolve()
     module_dir = Path(__file__).resolve().parent
-    for candidate in (module_dir, module_dir.parent):
+    for candidate in (module_dir, module_dir.parent, module_dir.parent.parent):
         if (candidate / "docker-compose.yml").is_file():
             return candidate
     return module_dir.parent
@@ -109,14 +110,14 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "mcp":
-        from .mcp_server import main as mcp_main
+        from .mcp.server import main as mcp_main
 
         mcp_main()
         return
 
     if args.command == "dashboard":
         env = os.environ.copy()
-        app = Path(__file__).resolve().parent / "dashboard.py"
+        app = Path(__file__).resolve().parent / "dashboard" / "app.py"
         subprocess.run(
             [sys.executable, "-m", "streamlit", "run", str(app)],
             env=env,

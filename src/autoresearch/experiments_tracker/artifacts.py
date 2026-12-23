@@ -11,7 +11,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from .db import Store, now
+from ..db import Store, now
 
 DEFAULT_EXCLUDES = {
     ".git",

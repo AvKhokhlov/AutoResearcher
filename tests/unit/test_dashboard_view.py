@@ -26,6 +26,13 @@ def _snapshots():
     }
 
 
+def _defs():
+    return {
+        "accuracy": {"unit": "%", "direction": "max", "tolerance": 0.25, "bounds": [0, 100]},
+        "latency_ms": {"unit": "ms", "direction": "min", "tolerance": 1.0},
+    }
+
+
 def _state(reference=None, selection=None):
     return {
         "selection": selection
@@ -71,7 +78,11 @@ def test_t03_t04_t05_t06_comparisons_and_pinned_panel():
     snapshots = _snapshots()
     state = _state()
     e13 = dashboard_view.evaluate_node_fields(
-        "E13", ["metrics.accuracy", "metrics.latency_ms"], state, snapshots
+        "E13",
+        ["metrics.accuracy", "metrics.latency_ms"],
+        state,
+        snapshots,
+        metric_definitions=_defs(),
     )
     entries = {item["field"]: item for item in e13["fields"]}
     assert entries["metrics.accuracy"]["value_text"] == "79%"
@@ -82,7 +93,11 @@ def test_t03_t04_t05_t06_comparisons_and_pinned_panel():
     assert entries["metrics.latency_ms"]["status"] == "better"
 
     e18 = dashboard_view.evaluate_node_fields(
-        "E18", ["metrics.accuracy", "metrics.latency_ms"], state, snapshots
+        "E18",
+        ["metrics.accuracy", "metrics.latency_ms"],
+        state,
+        snapshots,
+        metric_definitions=_defs(),
     )
     e18_entries = {item["field"]: item for item in e18["fields"]}
     assert e18_entries["metrics.accuracy"]["status"] == "within_tolerance"
@@ -90,7 +105,11 @@ def test_t03_t04_t05_t06_comparisons_and_pinned_panel():
 
     state["reference"] = {"mode": "parent", "parent_by_child": {"E18": "E13"}}
     e18_against_13 = dashboard_view.evaluate_node_fields(
-        "E18", ["metrics.accuracy", "metrics.latency_ms"], state, snapshots
+        "E18",
+        ["metrics.accuracy", "metrics.latency_ms"],
+        state,
+        snapshots,
+        metric_definitions=_defs(),
     )
     entries_13 = {item["field"]: item for item in e18_against_13["fields"]}
     assert entries_13["metrics.accuracy"]["delta"] == 3.25
@@ -100,14 +119,18 @@ def test_t03_t04_t05_t06_comparisons_and_pinned_panel():
 
     state["reference"] = {"mode": "parent", "parent_by_child": {}}
     ambiguous = dashboard_view.evaluate_node_fields(
-        "E18", ["metrics.accuracy"], state, snapshots
+        "E18", ["metrics.accuracy"], state, snapshots, metric_definitions=_defs()
     )
     assert ambiguous["reference"]["status"] == "choose_parent"
     assert ambiguous["fields"][0]["status"] == "choose_parent"
 
     state["reference"] = {"mode": "baseline", "id": "E12"}
     baseline = dashboard_view.evaluate_node_fields(
-        "E18", ["metrics.accuracy", "metrics.latency_ms"], state, snapshots
+        "E18",
+        ["metrics.accuracy", "metrics.latency_ms"],
+        state,
+        snapshots,
+        metric_definitions=_defs(),
     )
     baseline_entries = {item["field"]: item for item in baseline["fields"]}
     assert baseline_entries["metrics.accuracy"]["delta"] == 2.25
@@ -126,7 +149,7 @@ def test_t06_missing_unknown_direction_and_mismatched_units():
     snapshots = _snapshots()
     snapshot = snapshots["E18"]
     missing = dashboard_view.compare_field_values(
-        None, 80, "metrics.accuracy", {}
+        None, 80, "metrics.accuracy", _defs()
     )
     assert missing["status"] == "missing"
     assert missing["value_text"] == "missing"

@@ -3,9 +3,11 @@ from functools import lru_cache
 
 from mcp.server.mcpserver import MCPServer
 
-from . import artifacts, dashboard_state, memory, profiles, runner, service, stats, workspace
-from .config import Settings, load_settings
-from .db import Store
+from .. import memory
+from ..dashboard import state as dashboard_state
+from ..experiments_tracker import artifacts, profiles, runner, service, stats, workspace
+from ..config import Settings, load_settings
+from ..db import Store
 
 mcp = MCPServer(
     "autoresearch",

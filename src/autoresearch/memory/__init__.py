@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import Settings
+from ..config import Settings
 
 TASK_STATUSES = {"todo", "in_progress", "done", "cancelled"}
 

@@ -104,8 +104,12 @@ def test_v06_series_requires_explicit_reducer():
 
 
 def test_comparison_and_paired_seed_rules():
-    accuracy = mm.metric_definition_from_state("accuracy")
-    latency = mm.metric_definition_from_state("latency_ms")
+    definitions = {
+        "accuracy": {"unit": "%", "direction": "max", "tolerance": 0.25, "bounds": [0, 100]},
+        "latency_ms": {"unit": "ms", "direction": "min", "tolerance": 1.0},
+    }
+    accuracy = mm.metric_definition_from_state("accuracy", definitions)
+    latency = mm.metric_definition_from_state("latency_ms", definitions)
     accuracy_diff = mm.compare_values(79, 80, accuracy)
     assert accuracy_diff["delta"] == -1
     assert accuracy_diff["status"] == "worse"
@@ -128,6 +132,24 @@ def test_comparison_and_paired_seed_rules():
         5, 4, {"unit": "ms", "direction": "min"}, reference_definition={"unit": "pp"}
     )
     assert incompatible["status"] == "incomparable"
+    fraction = mm.compare_values(
+        0.90,
+        0.80,
+        {"scale": "fraction", "direction": "max", "tolerance": 0.25},
+    )
+    assert fraction["formatted_delta"] == "+10 pp"
+    percent = mm.compare_values(
+        90,
+        80,
+        {"scale": "percent", "direction": "max", "tolerance": 0.25},
+    )
+    assert percent["formatted_delta"] == "+10 pp"
+    unknown_metadata = mm.compare_values(
+        90,
+        80,
+        {"direction": "unknown", "unit": "%"},
+    )
+    assert unknown_metadata["status"] == "neutral"
     paired = mm.paired_seed_comparison(
         {1: 10, 2: 20, 3: 90}, {1: 12, 2: 19, 4: 100}
     )

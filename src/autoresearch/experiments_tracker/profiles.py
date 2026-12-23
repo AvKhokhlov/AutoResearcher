@@ -3,7 +3,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict
 
-from .db import Store, canonical_json, content_hash, now, validate_id
+from ..db import Store, canonical_json, content_hash, now, validate_id
 
 
 class ProfileDoc(BaseModel):
