@@ -155,9 +155,11 @@ An independent analysis subagent or OpenCode skill remains optional.
    `AUTORESEARCH_PROJECT` (`ar init`).
 3. In the target repository, add an MCP server entry to its OpenCode configuration with an absolute
    command (`/path/to/AutoResearcher/.venv/bin/autoresearch-mcp`), the target project name and
-   external workspace path. The MCP server reads `AUTORESEARCH_PROJECT` at process start; use a
-   separate entry or restart for a different project. Check the installed OpenCode version's MCP
-   schema (`mcp.servers` in newer versions; older configs use `mcp.<name>`).
+   external workspace path. Set `AUTORESEARCH_MCP_PROFILE=research` for the reduced 18-tool
+   research profile; omit it (or use `full`) for all 43 tools. The MCP server reads
+   `AUTORESEARCH_PROJECT` and the profile at process start; use separate entries or restart for a
+   different project/profile. Check the installed OpenCode version's MCP schema (`mcp.servers` in
+   newer versions; older configs use `mcp.<name>`). See `examples/opencode.json`.
 4. Add a short rule to the target repository's `AGENTS.md`:
    > For research tasks read the relevant AutoResearcher context and parent experiment before
    > editing. Use normal development tools. When asked to evaluate, create or reuse the experiment,
@@ -167,27 +169,38 @@ An independent analysis subagent or OpenCode skill remains optional.
    `profiles/harnesses/<name>.json` (or pass a preset path / explicit `command`). See
    `examples/harness.json` and the README.
 6. The primary agent workflow is:
-   - read context, lineage and results; find the best experiment with `best_experiment` (or choose an
-     explicit experiment/run specified by the researcher)
-   - retrieve code with `export_code(experiment_id=...)` or `export_code(run_id=...)`; optionally
-     inspect differences with `compare_source(...)`
-   - edit code/functionality in the target repository
-   - create a derived experiment with explicit `parents`, `overrides`, `hypothesis` and `motivation`
-   - call `launch_run(experiment_id, preset=..., seed=..., request_id=...)` (or `ar run`) — this
-     creates the pending run, stages source, archives it, and runs the harness from that staged copy
-     in a detached worker
+   - read context, lineage and results; find the best experiment with `best_experiment(metric=...,
+     games=[...], aggregation="macro_mean", direction="max|min", require_full_coverage=...)` (or choose
+     an explicit experiment/run specified by the researcher). If multi-group data has no objective,
+     ask which aggregation/groups to use; if multiple source digests contribute, ask which run to edit.
+   - materialize the exact source with `checkout_experiment(experiment_id=...)` or
+     `checkout_experiment(run_id=...)` (full profile also has `export_code`); edit under the returned
+     workspace `path`; optionally inspect changes with `compare_source(...)`
+   - create a derived experiment with explicit `parents`, `overrides`, `hypothesis`, `motivation` and
+     the checkout `workspace_id`. The workspace binding is provenance, not part of `config_hash`,
+     and is recoverable through `get_experiment`.
+   - call `launch_run(experiment_id, preset=..., seed=..., request_id=...)` (or `ar run`) — bound
+     launches stage the workspace contents (preset default repo root must not override the binding),
+     archive that staged tree, and execute from it in a detached worker. For multiple seeds of the
+     same implementation pass `source_run_id` from the first run to replay its exact archive; reject
+     digest mismatches before spawning.
    - poll with `get_run_status` / `get_run_logs`; compare with `leaderboard` / `compare_experiments`;
      update assessment, experiment notes and research memory
 
 ## Experiment/code retrieval
 
-- `best_experiment(metric=..., game=..., dataset=..., split=...)` returns the top ranked experiment,
-  best run, code artifact and candidate alternatives.
-- `export_code(experiment_id=..., run_id=..., destination=...)` extracts the specific experiment or
-  run code snapshot; a specific experiment/run always takes precedence over a leaderboard choice.
+- `best_experiment(metric=..., games=..., aggregation="macro_mean", direction="max"|"min",
+  require_full_coverage=...)` uses eligible completed/valid measurements only (excluding disputed,
+  invalid and tracked incomplete outputs), returns source/run provenance and asks for an objective
+  when several groups are present without an explicit aggregation.
+- `checkout_experiment(experiment_id=..., run_id=...)` verifies the run-owned archive and creates an
+  independent editable checkout; a specific run/experiment takes precedence over the leaderboard.
+  Missing run archives, corrupt digests, cross-project or missing workspaces are rejected; no
+  experiment-level archive is silently substituted for a missing run archive.
 - `compare_source(experiment_id_a=..., run_id_a=..., experiment_id_b=..., run_id_b=...)` reports
-  added/removed/changed source files between snapshots. Treat source changes as a reason to inspect
-  behavior, not as automatic experiment forking.
+  added/removed/changed source files between snapshots; a single derived experiment infers its
+  parent. Treat source changes as a reason to inspect behavior, not as automatic experiment forking.
+- `export_code(...)` remains available in the full profile for direct snapshot extraction.
 
 ## Rules
 

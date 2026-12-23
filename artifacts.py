@@ -455,6 +455,30 @@ def extract_archive(store: Store, sha256: str, destination: str | Path) -> dict:
         "files": files,
     }
 
+
+def verify_artifact(store: Store, sha256: str) -> dict:
+    info = get_artifact_info(store, sha256)
+    path = Path(info["abs_path"])
+    if not path.is_file():
+        raise FileNotFoundError(f"Stored artifact file not found: {path}")
+    actual_sha, actual_size = _file_digest(path)
+    if actual_sha != sha256:
+        raise ValueError(
+            f"Stored artifact {path} does not match recorded sha256 {sha256} "
+            f"(found {actual_sha}, {actual_size} bytes)"
+        )
+    return info
+
+
+def link_artifact(
+    store: Store,
+    owner_id: str,
+    sha256: str,
+    role: str = "file",
+    logical_path: str | None = None,
+) -> None:
+    _link_owner(store, owner_id, sha256, role, logical_path)
+
 def _jsonable(value):
     if isinstance(value, Decimal):
         return float(value)

@@ -16,6 +16,9 @@ repository.
 - Stdio MCP server for OpenCode and other agents
 - Tracked harness launcher (`ar run` / `launch_run`) with staged source copies, detached workers,
   logs, metrics ingestion, cancellation and recovery
+- Editable checkout workspaces bound to derived experiments (`checkout_experiment`,
+  `workspace_id`), exact replay, source comparison and objective-aware ranking
+- Reduced `research` MCP tool profile (18 tools) for OpenCode; `full` remains the unset default (43 tools)
 
 ## Requirements
 
@@ -105,6 +108,7 @@ place servers under `mcp.servers` and use `disabled`; older versions accept `mcp
         "environment": {
           "AUTORESEARCH_HOME": "/path/to/external-workspace",
           "AUTORESEARCH_PROJECT": "my-project",
+          "AUTORESEARCH_MCP_PROFILE": "research",
           "NEO4J_URI": "bolt://localhost:7687",
           "NEO4J_USER": "neo4j",
           "NEO4J_PASSWORD": "autoresearch"
@@ -115,9 +119,17 @@ place servers under `mcp.servers` and use `disabled`; older versions accept `mcp
 }
 ```
 
-The MCP server reads `AUTORESEARCH_PROJECT` at process start. Use a separate server entry per
-project or restart the agent after changing projects. Initialize that project once with
-`AUTORESEARCH_PROJECT=my-project .venv/bin/ar init`.
+The MCP server reads `AUTORESEARCH_PROJECT` and `AUTORESEARCH_MCP_PROFILE` at process start. Use a
+separate server entry per project or restart the agent after changing projects. Initialize that
+project once with `AUTORESEARCH_PROJECT=my-project .venv/bin/ar init`. See `examples/opencode.json`.
+
+`AUTORESEARCH_MCP_PROFILE=research` registers the 18-tool research profile
+(`get_research_context`, `read_memory`, `write_memory`, `search_experiments`, `get_experiment`,
+`get_lineage`, `best_experiment`, `checkout_experiment`, `create_experiment`, `update_experiment`,
+`compare_source`, `list_presets`, `launch_run`, `get_run_status`, `get_run_logs`, `stop_run`,
+`compare_experiments`, `query_parquet`). Unset or `full` keeps all 43 tools available for manual
+registration, artifact administration, profiles, tasks, reports and assessments. Unknown profile
+values are rejected at server startup.
 
 Add a short rule to the target repository's `AGENTS.md`:
 
@@ -127,21 +139,36 @@ Add a short rule to the target repository's `AGENTS.md`:
 > status, logs and per-game metrics. Report experiment and run IDs. Never treat record creation as
 > proof of execution.
 
-### Finding an experiment and getting its code
+### Finding an experiment, checking out code and launching edits
 
 The primary agent workflow supports both the best ranked experiment and an explicitly specified
-experiment/run:
+experiment/run. Reported scores are tied to the exact archived source that produced them:
 
-1. `leaderboard` / `best_experiment(metric=...)` finds the best experiment and returns candidate
-   rows, the best run and its code artifact.
-2. To use another experiment or run directly, call
-   `export_code(experiment_id="...")` or `export_code(run_id="...")`. The snapshot is extracted to
-   `destination` or the external workspace and returns the extracted path and file list.
-3. `compare_source(experiment_id_a=..., experiment_id_b=...)` (or `run_id_a/run_id_b`) reports added,
-   removed and changed source files against another snapshot.
-4. Edit the target repository with OpenCode's normal tools, create a derived experiment
-   (`create_experiment` with `parents`, `overrides`, `hypothesis`, `motivation`) and launch the
-   evaluation.
+1. `best_experiment(metric=..., games=[...], aggregation="macro_mean", direction="max|min",
+   require_full_coverage=True)` ranks eligible experiments and returns `score`, coverage,
+   `contributing_run_ids`, `source_run_id`, `source_digest`, `source_selection_required`,
+   `candidate_digests`, `best_run` and `candidates`. If several games/datasets/splits are present and
+   no objective is specified, it returns a structured `aggregation_required` response with available
+   groups. If contributing runs have multiple source digests, it returns the score with
+   `source_selection_required` and candidates.
+2. `checkout_experiment(experiment_id="...")` or `checkout_experiment(run_id="...")` verifies the
+   archived SHA-256 and extracts a fresh editable workspace under
+   `$AUTORESEARCH_HOME/projects/<project>/workspaces/<workspace_id>/tree` (manifest kept outside the
+   tree). It returns `workspace_id`, absolute `path`, source experiment/run, base digest and
+   warnings; repeated checkouts are independent and nonempty destinations are rejected. Full
+   profile can also use `export_code(...)`.
+3. Edit files under the checkout path with OpenCode's normal tools and create a derived experiment
+   with `workspace_id=...`, `parents=[source_experiment]`, `overrides`, `hypothesis` and
+   `motivation`. The workspace binding is persisted on the experiment and is separate from
+   `config_hash`; `get_experiment` recovers it in a new session.
+4. Launch the child with only the preset and seed (`launch_run(experiment_id=..., preset=...,
+   seed=...)`); the bound workspace is staged, archived and executed even if the preset's default
+   root points at the live repository. `repo_root` conflicts, missing/stale checkouts, escaping
+   symlinks, live `PYTHONPATH`/editable roots and entry points bypassing the staged tree are
+   rejected before spawn. For multiple seeds from identical code, pass
+   `source_run_id=<first_run_id>` to replay the exact archived source with a new run ID; the digest
+   must verify before spawn. `compare_source(...)` compares snapshots (and infers the single parent
+   for a derived experiment).
 5. Compare with `compare_experiments`, `leaderboard`, `generate_report` and update memory.
 
 ### Tracked harness runs
@@ -188,6 +215,13 @@ tracked launch:
 - preserves failed/interrupted runs and diagnostics
 - uses a detached worker with heartbeat/completion manifest so status can be retrieved after
   reconnecting; retries with the same `request_id` return the existing run without launching again
+  and reject a different experiment/seed/preset/source selection under that ID
+- excludes invalid/disputed assessments and tracked incomplete outputs from default ranking;
+  empty/duplicate measurement records, non-finite values and conflicting payloads for the same
+  measurement ID are rejected; identical replay is a no-op
+- defaults to max ranking and keeps grouped browsing; `aggregation="macro_mean"` averages episodes
+  per run/game, runs per seed/game, seeds per game and requested games equally, reporting coverage
+  and distinct seed counts
 
 Example prompts to the developer agent:
 

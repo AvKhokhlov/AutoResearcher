@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -101,6 +102,16 @@ class Store:
                 "CREATE INDEX run_request IF NOT EXISTS FOR (n:Run) ON (n.request_id)",
             ]
         )
-        with self.driver.session() as session:
-            for query in constraints:
-                session.run(query).consume()
+        for query in constraints:
+            last_error = None
+            for attempt in range(6):
+                try:
+                    with self.driver.session() as session:
+                        session.run(query).consume()
+                    last_error = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    time.sleep(0.1 * (attempt + 1))
+            if last_error is not None:
+                raise last_error

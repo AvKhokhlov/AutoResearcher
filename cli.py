@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import memory, profiles, runner
+from . import memory, profiles, runner, workspace
 from .config import Settings, load_settings
 from .db import Store
 
@@ -72,6 +72,19 @@ def main(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--python")
     run_parser.add_argument("--timeout", type=float)
     run_parser.add_argument("--detach", action="store_true")
+    run_parser.add_argument("--workspace-id")
+    run_parser.add_argument("--source-run-id")
+    checkout_parser = sub.add_parser(
+        "checkout", help="Checkout an experiment/run source into an editable workspace"
+    )
+    checkout_parser.add_argument("experiment_id", nargs="?")
+    checkout_parser.add_argument("--run-id")
+    checkout_parser.add_argument("--destination")
+    checkout_parser.add_argument("--metric", default="score")
+    checkout_parser.add_argument("--aggregation")
+    checkout_parser.add_argument("--direction", default="max")
+    checkout_parser.add_argument("--games", nargs="*")
+    checkout_parser.add_argument("--require-full-coverage", action="store_true")
     status_parser = sub.add_parser("run-status", help="Show run status and heartbeat")
     status_parser.add_argument("run_id")
     logs_parser = sub.add_parser("run-logs", help="Show bounded run log tails")
@@ -127,6 +140,25 @@ def main(argv: list[str] | None = None) -> None:
                 python_executable=args.python,
                 timeout=args.timeout,
                 wait=not args.detach,
+                workspace_id=args.workspace_id,
+                source_run_id=args.source_run_id,
+            )
+        print(json.dumps(result, indent=2, default=str))
+        return
+
+    if args.command == "checkout":
+        with Store(settings) as store:
+            store.init_schema()
+            result = workspace.checkout_experiment(
+                store,
+                experiment_id=args.experiment_id,
+                run_id=args.run_id,
+                destination=args.destination,
+                metric=args.metric,
+                aggregation=args.aggregation,
+                direction=args.direction,
+                games=args.games,
+                require_full_coverage=args.require_full_coverage,
             )
         print(json.dumps(result, indent=2, default=str))
         return

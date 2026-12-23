@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import uuid
 
 from . import artifacts
@@ -63,6 +64,7 @@ def _decode_experiment(props: dict) -> dict:
             "overrides_json": "overrides",
             "model_card_json": "model_card",
             "profiles_json": "profiles",
+            "workspace_json": "workspace",
         },
     )
 
@@ -315,6 +317,7 @@ def create_experiment(
     conclusion: str = "",
     limitations: str = "",
     next_steps: str = "",
+    workspace_id: str | None = None,
 ) -> dict:
     validate_id(experiment_id, "experiment id")
     uid = _experiment_uid(store, experiment_id)
@@ -358,6 +361,16 @@ def create_experiment(
     )
     resolved = _merge_config(resolved, overrides)
     config_hash = content_hash(resolved)
+    workspace = None
+    if workspace_id is not None:
+        from . import workspace as workspace_api
+
+        workspace = workspace_api.load_workspace(store, workspace_id)
+        if workspace["source_experiment_id"] not in parents:
+            raise ValueError(
+                f"Workspace {workspace_id} source experiment "
+                f"{workspace['source_experiment_id']!r} is not among parents {parents}"
+            )
 
     model = resolved.get("model") if isinstance(resolved.get("model"), dict) else {}
     quantization = model.get("quantization")
@@ -397,6 +410,7 @@ def create_experiment(
                 profiles_json: $profiles_json,
                 model_name: $model_name, model_type: $model_type,
                 quantization: $quantization, algorithm: $algorithm,
+                workspace_id: $workspace_id, workspace_json: $workspace_json,
                 created_at: $now, updated_at: $now
             })
             """,
@@ -419,6 +433,8 @@ def create_experiment(
             overrides_json=canonical_json(overrides),
             model_card_json=canonical_json(model),
             profiles_json=canonical_json(profile_refs),
+            workspace_id=workspace_id,
+            workspace_json=canonical_json(workspace) if workspace else None,
             **{k: v for k, v in materialized.items()},
             now=created,
         )
@@ -778,6 +794,11 @@ def update_run(
     command: list | str | None = None,
     source_digest: str | None = None,
     config_hash: str | None = None,
+    source_origin: str | None = None,
+    source_run_id: str | None = None,
+    workspace_id: str | None = None,
+    base_digest: str | None = None,
+    executed_digest: str | None = None,
 ) -> dict:
     if status is not None and status not in RUN_STATUSES:
         raise ValueError(f"status must be one of {sorted(RUN_STATUSES)}")
@@ -804,6 +825,16 @@ def update_run(
         props["source_digest"] = source_digest
     if config_hash is not None:
         props["config_hash"] = config_hash
+    if source_origin is not None:
+        props["source_origin"] = source_origin
+    if source_run_id is not None:
+        props["source_run_id"] = source_run_id
+    if workspace_id is not None:
+        props["workspace_id"] = workspace_id
+    if base_digest is not None:
+        props["base_digest"] = base_digest
+    if executed_digest is not None:
+        props["executed_digest"] = executed_digest
     uid = _run_uid(store, run_id)
     token = uuid.uuid4().hex
     with store.driver.session() as session:
@@ -910,6 +941,22 @@ def list_runs(store: Store, experiment_id: str) -> list[dict]:
     return [_decode_run(row["r"]) for row in rows]
 
 
+def _validate_metrics_payload(value) -> None:
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise ValueError("metrics must not contain non-finite values")
+        return
+    if isinstance(value, dict):
+        for nested in value.values():
+            _validate_metrics_payload(nested)
+        return
+    if isinstance(value, list):
+        for nested in value:
+            _validate_metrics_payload(nested)
+
+
 def add_result(
     store: Store,
     run_id: str,
@@ -922,6 +969,7 @@ def add_result(
 ) -> dict:
     if not isinstance(metrics, dict) or not metrics:
         raise ValueError("metrics must be a non-empty mapping")
+    _validate_metrics_payload(metrics)
     if measurement_id is not None:
         if not isinstance(measurement_id, str) or not measurement_id.strip():
             raise ValueError("measurement_id must be a non-empty string")
@@ -932,6 +980,25 @@ def add_result(
         ).hexdigest()
         result_id = "res_" + digest[:12]
         uid = _uid(store, result_id)
+        existing = store.read(
+            "MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid
+        )
+        if existing:
+            existing_props = existing[0]["s"]
+            expected_payload = canonical_json(metrics)
+            same = (
+                existing_props.get("metrics_json") == expected_payload
+                and existing_props.get("dataset") == dataset
+                and existing_props.get("split") == split
+                and existing_props.get("game") == game
+                and existing_props.get("episode") == episode
+                and existing_props.get("measurement_id") == measurement_id
+            )
+            if not same:
+                raise ValueError(
+                    f"Conflicting payload for measurement {measurement_id!r} on run {run_id}"
+                )
+            return _decode_result(existing_props)
         metric_props = {}
         for key, value in metrics.items():
             if isinstance(value, (bool, int, float, str)):

@@ -90,7 +90,6 @@ def main(argv: list[str] | None = None) -> int:
     settings = load_settings()
     settings.ensure_dirs()
     store = Store(settings)
-    store.init_schema()
     run_dir = settings.runs_dir / run_id
     manifest = _read_json(run_dir / "manifest.json")
     if manifest is None:
@@ -121,6 +120,30 @@ def main(argv: list[str] | None = None) -> int:
             finalize_run(store, run_id, manifest, completion)
             return 0
         env = _sanitized_environment(manifest.get("env_extra"))
+        forbidden_roots = [
+            Path(root).resolve()
+            for root in manifest.get("forbidden_import_roots") or []
+        ]
+        if forbidden_roots and env.get("PYTHONPATH"):
+            kept = []
+            for entry in env["PYTHONPATH"].split(os.pathsep):
+                if not entry:
+                    continue
+                try:
+                    resolved_entry = Path(entry).expanduser().resolve()
+                except OSError:
+                    kept.append(entry)
+                    continue
+                if any(
+                    resolved_entry == root or root in resolved_entry.parents
+                    for root in forbidden_roots
+                ):
+                    continue
+                kept.append(entry)
+            if kept:
+                env["PYTHONPATH"] = os.pathsep.join(kept)
+            else:
+                env.pop("PYTHONPATH", None)
         env.setdefault("PYTHONUNBUFFERED", "1")
         env_keys = sorted(key for key in env if not SENSITIVE_ENV_RE.search(key))
         stdout_handle = None

@@ -1,5 +1,6 @@
 import fnmatch
 import json
+import math
 import os
 import re
 import shlex
@@ -10,9 +11,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import artifacts, service, stats
+from . import artifacts, service, stats, workspace
 from .config import Settings
-from .db import Store, canonical_json, now
+from .db import Store, canonical_json, content_hash, now
 
 DEFAULT_EXCLUDE_DIRS = {
     ".git",
@@ -280,18 +281,38 @@ def _parse_metrics_file(path: Path) -> tuple[list[dict], str | None]:
         raw_records = data
     else:
         return [], "malformed: expected a JSON object or list"
+
+    def valid_metrics(value) -> bool:
+        if isinstance(value, bool) or value is None or isinstance(value, str):
+            return True
+        if isinstance(value, (int, float)):
+            return math.isfinite(float(value))
+        if isinstance(value, dict):
+            return all(valid_metrics(nested) for nested in value.values())
+        if isinstance(value, list):
+            return all(valid_metrics(nested) for nested in value)
+        return True
+
+    if not raw_records:
+        return [], "malformed: empty records"
     records = []
+    seen_measurements = set()
     for index, item in enumerate(raw_records):
         if not isinstance(item, dict):
             return [], f"malformed: record {index} is not an object"
         metrics = item.get("metrics")
         if not isinstance(metrics, dict) or not metrics:
             return [], f"malformed: record {index} is missing metrics"
+        if not valid_metrics(metrics):
+            return [], f"malformed: record {index} contains non-finite metrics"
         measurement_id = item.get("measurement_id")
         if measurement_id is None:
             measurement_id = "default" if len(raw_records) == 1 else f"record-{index}"
         if not isinstance(measurement_id, str) or not measurement_id.strip():
             return [], f"malformed: record {index} has invalid measurement_id"
+        if measurement_id in seen_measurements:
+            return [], f"malformed: duplicate measurement_id {measurement_id!r}"
+        seen_measurements.add(measurement_id)
         records.append(
             {
                 "measurement_id": measurement_id,
@@ -424,61 +445,136 @@ def compare_source(
     }
 
 
+def _verified_run_archive(store: Store, run_id: str, digest: str | None) -> dict | None:
+    codes = _code_artifacts(store, run_id)
+    for item in reversed(codes):
+        if digest is not None and item.get("sha256") != digest:
+            continue
+        try:
+            artifacts.verify_artifact(store, item["sha256"])
+        except (FileNotFoundError, ValueError, KeyError):
+            continue
+        return item
+    return None
+
+
 def best_experiment(
     store: Store,
     metric: str = "score",
     root_id: str | None = None,
     filters: dict | None = None,
     include_invalid: bool = False,
+    include_incomplete: bool = False,
     dataset: str | None = None,
     split: str | None = None,
     game: str | None = None,
+    games: list[str] | None = None,
     aggregation: str | None = None,
+    direction: str = "max",
+    require_full_coverage: bool = False,
 ) -> dict:
-    board = stats.leaderboard(
+    selection = stats.select_experiment_scores(
         store,
-        root_id=root_id,
         metric=metric,
+        root_id=root_id,
         include_invalid=include_invalid,
         filters=filters,
-        limit=50,
+        include_incomplete=include_incomplete,
         dataset=dataset,
         split=split,
         game=game,
+        games=games,
         aggregation=aggregation,
+        direction=direction,
+        require_full_coverage=require_full_coverage,
     )
-    if not board:
-        return {"found": False, "metric": metric, "candidates": []}
-    row = board[0]
+    if selection.get("aggregation_required"):
+        return {
+            "found": False,
+            "aggregation_required": True,
+            "available_groups": selection.get("available_groups") or [],
+            "available_games": sorted(
+                {
+                    item.get("game")
+                    for item in selection.get("available_groups") or []
+                    if item.get("game") is not None
+                }
+            ),
+            "metric": metric,
+            "direction": direction,
+            "candidates": [],
+        }
+    if not selection.get("found") or selection.get("best") is None:
+        return {
+            "found": False,
+            "aggregation_required": False,
+            "metric": metric,
+            "direction": direction,
+            "candidates": selection.get("candidates") or [],
+        }
+    row = selection["best"]
     experiment = service.get_experiment(store, row["experiment_id"])
-    runs = sorted(
-        service.list_runs(store, row["experiment_id"]),
-        key=lambda item: item.get("created_at") or "",
-        reverse=True,
+    contributing_run_ids = list(row.get("contributing_run_ids") or [])
+    source_digests = list(row.get("source_digests") or [])
+    candidate_runs = []
+    for run_id in contributing_run_ids:
+        run = service.get_run(store, run_id)
+        candidate_runs.append(
+            {
+                "run_id": run_id,
+                "status": run.get("status"),
+                "assessment": run.get("assessment"),
+                "seed": run.get("seed"),
+                "source_digest": run.get("source_digest"),
+            }
+        )
+    selected_run = None
+    selected_artifact = None
+    source_selection_required = False
+    candidate_digests = sorted(source_digests)
+    if len(source_digests) > 1:
+        source_selection_required = True
+    elif len(source_digests) == 1:
+        digest = source_digests[0]
+        for run_id in sorted(contributing_run_ids):
+            run = service.get_run(store, run_id)
+            if run.get("source_digest") != digest:
+                continue
+            artifact = _verified_run_archive(store, run_id, digest)
+            if artifact is not None:
+                selected_run = run
+                selected_artifact = artifact
+                break
+        if selected_run is None:
+            candidate_digests = [digest]
+            source_selection_required = True
+    else:
+        for run_id in sorted(contributing_run_ids):
+            artifact = _verified_run_archive(store, run_id, None)
+            if artifact is not None:
+                selected_run = service.get_run(store, run_id)
+                selected_artifact = artifact
+                break
+    best_run = (
+        service.get_run(store, selected_run["id"]) if selected_run is not None else None
     )
-    best_run = next(
-        (run for run in runs if run.get("status") == "completed"), None
-    ) or (runs[0] if runs else None)
-    code_artifact = None
-    if best_run is not None:
-        codes = _code_artifacts(store, best_run["id"])
-        if codes:
-            code_artifact = codes[-1]
-    if code_artifact is None:
-        codes = _code_artifacts(store, row["experiment_id"])
-        if codes:
-            code_artifact = codes[-1]
-    return {
+    result = {
         **row,
         "found": True,
+        "aggregation_required": False,
         "metric": metric,
         "row": row,
         "experiment": experiment,
-        "best_run": service.get_run(store, best_run["id"]) if best_run else None,
-        "code_artifact": code_artifact,
-        "candidates": board[:10],
+        "best_run": best_run,
+        "source_run_id": selected_run["id"] if selected_run is not None else None,
+        "source_digest": selected_artifact["sha256"] if selected_artifact else None,
+        "source_selection_required": source_selection_required,
+        "candidate_digests": candidate_digests,
+        "candidate_runs": candidate_runs,
+        "code_artifact": selected_artifact,
+        "candidates": selection.get("candidates") or [],
     }
-
+    return result
 
 def collect_outputs(
     store: Store,
@@ -751,10 +847,16 @@ def get_run_status(store: Store, run_id: str) -> dict:
     run_dir = _run_dir(store.settings, run_id)
     runtime = _read_json(_runtime_path(run_dir))
     heartbeat = _read_json(run_dir / "heartbeat.json")
+    results = run.get("results") or []
+    artifacts = run.get("artifacts") or []
     return {
         **run,
         "run_id": run_id,
         "run_dir": str(run_dir),
+        "results": results[:100],
+        "result_count": len(results),
+        "artifacts": artifacts[:50],
+        "artifact_count": len(artifacts),
         "runtime": runtime,
         "heartbeat": heartbeat,
         "logs": {
@@ -792,7 +894,8 @@ def _result_payload(
 ) -> dict:
     run = service.get_run(store, run_id)
     run_dir = _run_dir(store.settings, run_id)
-    return {
+    metadata = run.get("metadata") or {}
+    result = {
         **run,
         "run_id": run_id,
         "created": created,
@@ -801,6 +904,158 @@ def _result_payload(
         "stdout_path": str(run_dir / "stdout.log"),
         "stderr_path": str(run_dir / "stderr.log"),
     }
+    for key in (
+        "source_origin",
+        "source_run_id",
+        "workspace_id",
+        "base_digest",
+        "executed_digest",
+    ):
+        if key in metadata:
+            result[key] = metadata[key]
+    return result
+
+
+def _check_editable_install(target_python: str, forbidden_roots: list[Path]) -> None:
+    if not forbidden_roots:
+        return
+    roots = [str(Path(root).resolve()) for root in forbidden_roots]
+    code = (
+        "import site\n"
+        "paths = []\n"
+        "try:\n"
+        "    paths.extend(site.getsitepackages())\n"
+        "except Exception:\n"
+        "    pass\n"
+        "try:\n"
+        "    paths.append(site.getusersitepackages())\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print('\\n'.join(dict.fromkeys(paths)))\n"
+    )
+    try:
+        result = subprocess.run(
+            [target_python, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    if result.returncode != 0:
+        return
+    for line in result.stdout.splitlines():
+        site_dir = Path(line.strip())
+        if not site_dir.is_dir():
+            continue
+        for path in list(site_dir.glob("*.pth")) + list(
+            site_dir.glob("__editable__*")
+        ):
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if any(root in text for root in roots):
+                raise ValueError(
+                    f"Target Python {target_python} has an editable install pointing at "
+                    f"live source root via {path}; use a clean target interpreter"
+                )
+
+
+def _validate_preset_entry(preset_data: dict) -> None:
+    entry = preset_data.get("entry")
+    if entry is None:
+        return
+    entry_path = Path(str(entry))
+    if entry_path.is_absolute() or ".." in entry_path.parts:
+        raise ValueError(
+            f"Preset entry point must be relative to the staged source tree: {entry}"
+        )
+
+
+def _validate_staged_tree(staged_dir: Path) -> None:
+    root = staged_dir.resolve()
+    for directory, dirs, files in os.walk(staged_dir, followlinks=False):
+        directory_path = Path(directory)
+        for name in list(dirs) + list(files):
+            entry = directory_path / name
+            if not entry.is_symlink():
+                continue
+            target = entry.resolve()
+            if target != root and root not in target.parents:
+                raise ValueError(
+                    f"Staged source contains escaping symlink: {entry} -> {target}"
+                )
+
+
+def _validate_command_bypass(
+    argv: list[str],
+    target_python: str,
+    allowed_paths: set[str],
+    forbidden_roots: list[Path],
+) -> None:
+    if not forbidden_roots:
+        return
+    resolved_roots = [Path(root).resolve() for root in forbidden_roots]
+    for token in argv:
+        if token == target_python or token in allowed_paths:
+            continue
+        token_path = Path(token)
+        if not token_path.is_absolute():
+            continue
+        resolved = token_path.resolve()
+        if any(resolved == root or root in resolved.parents for root in resolved_roots):
+            raise ValueError(
+                f"Command token bypasses staged source tree: {token}"
+            )
+
+
+def _request_fingerprint(
+    experiment_id: str,
+    seed,
+    preset_data: dict,
+    preset_name,
+    command,
+    source_run_id,
+    workspace_id,
+) -> str:
+    return content_hash(
+        {
+            "experiment_id": experiment_id,
+            "seed": seed,
+            "preset_name": preset_name,
+            "preset": preset_data,
+            "command": command,
+            "source_run_id": source_run_id,
+            "workspace_id": workspace_id,
+        }
+    )
+
+
+def _check_existing_request(
+    store: Store,
+    request_id: str | None,
+    experiment_id: str,
+    fingerprint: str,
+) -> dict | None:
+    if not request_id:
+        return None
+    existing = service.get_run_by_request_id(store, request_id)
+    if existing is None:
+        return None
+    if existing["experiment_id"] != experiment_id:
+        raise ValueError(
+            f"request_id {request_id!r} already belongs to experiment "
+            f"{existing['experiment_id']!r}"
+        )
+    metadata = existing.get("metadata") or {}
+    existing_fp = metadata.get("request_fingerprint")
+    if existing_fp is not None and existing_fp != fingerprint:
+        raise ValueError(
+            f"request_id {request_id!r} was already used with different launch parameters"
+        )
+    return _result_payload(store, existing["id"], created=False)
 
 
 def wait_for_run(
@@ -835,42 +1090,155 @@ def launch_run(
     metadata: dict | None = None,
     wait: bool = False,
     run_id: str | None = None,
+    workspace_id: str | None = None,
+    source_run_id: str | None = None,
 ) -> dict:
-    if request_id:
-        existing = service.get_run_by_request_id(store, request_id)
-        if existing is not None:
-            if existing["experiment_id"] != experiment_id:
-                raise ValueError(
-                    f"request_id {request_id!r} already belongs to experiment "
-                    f"{existing['experiment_id']!r}"
-                )
-            return _result_payload(store, existing["id"], created=False)
     preset_data = load_preset(store.settings, preset)
     preset_name = (
         preset_data.get("id")
         or (preset if isinstance(preset, str) else None)
         or preset_data.get("name")
     )
+    _validate_preset_entry(preset_data)
     experiment = service.get_experiment(store, experiment_id)
-    resolve_repo = (
-        repo_root
-        or preset_data.get("repo_root")
-        or preset_data.get("repo")
+    fingerprint = _request_fingerprint(
+        experiment_id,
+        seed,
+        preset_data,
+        preset_name,
+        command,
+        source_run_id,
+        workspace_id,
     )
-    if resolve_repo is None:
-        raise ValueError("Repository root is required (repo_root or preset repo_root)")
-    repo_path = Path(resolve_repo).expanduser().resolve()
-    if not repo_path.is_dir():
-        raise FileNotFoundError(f"Repository root not found: {repo_path}")
+    existing_payload = _check_existing_request(
+        store, request_id, experiment_id, fingerprint
+    )
+    if existing_payload is not None:
+        return existing_payload
+
+    bound_workspace_id = experiment.get("workspace_id")
+    effective_workspace_id = bound_workspace_id
+    workspace_info = None
+    if workspace_id is not None:
+        if bound_workspace_id and workspace_id != bound_workspace_id:
+            raise ValueError(
+                f"Experiment {experiment_id} is bound to workspace "
+                f"{bound_workspace_id!r}, not {workspace_id!r}"
+            )
+        effective_workspace_id = workspace_id
+    if source_run_id is not None and workspace_id is not None:
+        raise ValueError("Conflicting explicit workspace_id and source_run_id")
+
+    source_run_selection = None
+    source_run_artifact = None
+    source_digest_override = None
+    base_digest = None
+    source_origin = None
+    source_repo_root = None
+    forbidden_roots: list[Path] = []
+
+    if source_run_id is not None:
+        source_run_selection = service.get_run(store, source_run_id)
+        if source_run_selection["experiment_id"] != experiment_id:
+            raise ValueError(
+                f"source_run_id {source_run_id!r} belongs to a different experiment"
+            )
+        if repo_root is not None:
+            raise ValueError("Explicit repo_root conflicts with source_run_id replay")
+        warnings = []
+        source_run_artifact, digest, recorded = workspace._resolve_run_archive(
+            store, source_run_selection, warnings
+        )
+        source_digest_override = recorded or digest
+        base_digest = digest
+        source_origin = "source_run_archive"
+        preset_root = preset_data.get("repo_root") or preset_data.get("repo")
+        if preset_root:
+            try:
+                forbidden_roots.append(Path(str(preset_root)).expanduser().resolve())
+            except OSError:
+                pass
+        if workspace_id is None and bound_workspace_id:
+            effective_workspace_id = bound_workspace_id
+        if source_run_selection.get("metadata", {}).get("workspace_id"):
+            if effective_workspace_id is None:
+                effective_workspace_id = source_run_selection["metadata"]["workspace_id"]
+        if effective_workspace_id:
+            workspace_info = workspace.load_workspace(store, effective_workspace_id)
+            if workspace_info.get("base_digest"):
+                try:
+                    artifacts.verify_artifact(store, workspace_info["base_digest"])
+                except (FileNotFoundError, KeyError, ValueError) as exc:
+                    raise ValueError(
+                        f"Workspace {effective_workspace_id} binding is stale: {exc}"
+                    ) from exc
+    elif effective_workspace_id is not None:
+        workspace_info = workspace.load_workspace(store, effective_workspace_id)
+        if bound_workspace_id != effective_workspace_id:
+            if workspace_info["source_experiment_id"] not in (
+                experiment.get("parents") or []
+            ):
+                raise ValueError(
+                    f"Workspace {effective_workspace_id} source experiment is not a parent "
+                    f"of {experiment_id}"
+                )
+        if workspace_info.get("base_digest"):
+            try:
+                artifacts.verify_artifact(store, workspace_info["base_digest"])
+            except (FileNotFoundError, KeyError, ValueError) as exc:
+                raise ValueError(
+                    f"Workspace {effective_workspace_id} binding is stale: {exc}"
+                ) from exc
+        workspace_path = Path(workspace_info["path"]).resolve()
+        if repo_root is not None:
+            explicit_root = Path(repo_root).expanduser().resolve()
+            if explicit_root != workspace_path:
+                raise ValueError(
+                    f"Conflicting repo_root {explicit_root} for workspace-bound launch "
+                    f"{effective_workspace_id}"
+                )
+        source_repo_root = workspace_path
+        source_origin = "workspace"
+        base_digest = workspace_info.get("base_digest")
+        forbidden_roots.append(workspace_path)
+        preset_root = preset_data.get("repo_root") or preset_data.get("repo")
+        if preset_root:
+            try:
+                forbidden_roots.append(Path(str(preset_root)).expanduser().resolve())
+            except OSError:
+                pass
+    else:
+        resolve_repo = repo_root or preset_data.get("repo_root") or preset_data.get("repo")
+        if resolve_repo is None:
+            raise ValueError(
+                "Repository root is required (workspace binding, repo_root or preset repo_root)"
+            )
+        source_repo_root = Path(resolve_repo).expanduser().resolve()
+        if not source_repo_root.is_dir():
+            raise FileNotFoundError(f"Repository root not found: {source_repo_root}")
+        source_origin = "repo_root"
+        forbidden_roots.append(source_repo_root)
+
     target_python = str(
         python_executable or preset_data.get("python") or sys.executable
     )
+    _check_editable_install(target_python, forbidden_roots)
     timeout_value = timeout if timeout is not None else preset_data.get("timeout")
+    request_metadata = {
+        "request_id": request_id,
+        "request_fingerprint": fingerprint,
+        "request_seed": seed,
+        "request_preset": preset_name,
+        "request_source_run_id": source_run_id,
+        "request_workspace_id": workspace_id,
+        "request_command": command,
+    }
     initial_metadata = {
         **(metadata or {}),
-        "request_id": request_id,
+        **request_metadata,
         "preset": preset_name,
         "tracked_launch": True,
+        "source_origin": source_origin,
     }
     try:
         run = service.create_run(
@@ -887,8 +1255,19 @@ def launch_run(
         if request_id:
             existing = service.get_run_by_request_id(store, request_id)
             if existing is not None and existing["experiment_id"] == experiment_id:
-                return _result_payload(store, existing["id"], created=False)
+                return _check_existing_request(
+                    store, request_id, experiment_id, fingerprint
+                ) or _result_payload(store, existing["id"], created=False)
         raise exc
+    if request_id and run.get("metadata", {}).get("request_fingerprint") not in (
+        None,
+        fingerprint,
+    ):
+        existing_existing = _check_existing_request(
+            store, request_id, experiment_id, fingerprint
+        )
+        if existing_existing is not None:
+            return existing_existing
     actual_run_id = run["id"]
     run_dir = _run_dir(store.settings, actual_run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -900,22 +1279,41 @@ def launch_run(
     else:
         os.close(lock_fd)
 
+    used_workspace_id = effective_workspace_id
+    resolved_source_run_id = source_run_id
+    if source_run_id is None and workspace_info is not None:
+        resolved_source_run_id = workspace_info.get("source_run_id")
     try:
         config_path = run_dir / "config.json"
         config_path.write_text(
             canonical_json(experiment["config"]), encoding="utf-8"
         )
-        staged_dir = stage_source(
-            repo_path,
-            run_dir / "source",
-            exclude=(
-                list(preset_data.get("exclude") or []) + list(exclude or [])
-            ),
-        )
-        code_artifact = artifacts.snapshot_code(
-            store, actual_run_id, staged_dir
-        )
-        source_digest = code_artifact["sha256"]
+        staged_dir = run_dir / "source"
+        if source_run_id is not None:
+            if staged_dir.exists():
+                shutil.rmtree(staged_dir)
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            artifacts.extract_archive(store, source_run_artifact["sha256"], staged_dir)
+            artifacts.link_artifact(
+                store,
+                actual_run_id,
+                source_run_artifact["sha256"],
+                role="code",
+                logical_path="code.tar.gz",
+            )
+            code_artifact = source_run_artifact
+            source_digest = source_digest_override
+        else:
+            staged_dir = stage_source(
+                source_repo_root,
+                staged_dir,
+                exclude=(
+                    list(preset_data.get("exclude") or []) + list(exclude or [])
+                ),
+            )
+            code_artifact = artifacts.snapshot_code(store, actual_run_id, staged_dir)
+            source_digest = code_artifact["sha256"]
+        _validate_staged_tree(staged_dir)
         output_dir = run_dir / "output"
         output_dir.mkdir(parents=True, exist_ok=True)
         metrics_template = (
@@ -923,9 +1321,14 @@ def launch_run(
             or preset_data.get("metrics_file")
             or "{out_dir}/metrics.json"
         )
+        repo_context = (
+            str(source_repo_root)
+            if source_repo_root is not None
+            else str(staged_dir)
+        )
         context = {
             "python": target_python,
-            "repo": str(repo_path),
+            "repo": repo_context,
             "staged_repo": str(staged_dir),
             "config": str(config_path),
             "seed": None if seed is None else str(seed),
@@ -945,17 +1348,42 @@ def launch_run(
             context,
             target_python,
         )
-        git_revision = _git_revision(repo_path)
+        allowed_paths = {
+            target_python,
+            str(config_path),
+            str(output_dir),
+            str(metrics_path),
+            str(staged_dir),
+            str(staged_dir.resolve()),
+        }
+        _validate_command_bypass(
+            effective_argv,
+            target_python,
+            allowed_paths,
+            forbidden_roots,
+        )
+        git_revision = (
+            _git_revision(source_repo_root)
+            if source_repo_root is not None
+            else None
+        )
+        if base_digest is None:
+            base_digest = source_digest
         full_metadata = {
             **initial_metadata,
             "preset": preset_name,
-            "repo_root": str(repo_path),
+            "repo_root": str(source_repo_root) if source_repo_root else None,
             "working_directory": str(staged_dir),
             "interpreter": target_python,
             "config_path": str(config_path),
             "output_dir": str(output_dir),
             "metrics_file": str(metrics_path),
             "source_digest": source_digest,
+            "executed_digest": source_digest,
+            "base_digest": base_digest,
+            "source_origin": source_origin,
+            "source_run_id": resolved_source_run_id,
+            "workspace_id": used_workspace_id,
             "config_hash": experiment["config_hash"],
             "git_commit": git_revision,
             "staged_source": True,
@@ -968,6 +1396,11 @@ def launch_run(
             git_commit=git_revision,
             source_digest=source_digest,
             config_hash=experiment["config_hash"],
+            source_origin=source_origin,
+            source_run_id=resolved_source_run_id,
+            workspace_id=used_workspace_id,
+            base_digest=base_digest,
+            executed_digest=source_digest,
             metadata=full_metadata,
         )
         manifest = {
@@ -990,6 +1423,9 @@ def launch_run(
                 **(preset_data.get("env") or {}),
                 **(env or {}),
             },
+            "forbidden_import_roots": [
+                str(Path(root).resolve()) for root in forbidden_roots
+            ],
             "source_digest": source_digest,
             "config_hash": experiment["config_hash"],
             "metadata": full_metadata,
