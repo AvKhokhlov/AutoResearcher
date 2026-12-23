@@ -1,0 +1,17 @@
+{
+  "id": "default",
+  "repo_root": "/absolute/path/to/target-repo",
+  "python": "/absolute/path/to/target-venv/bin/python",
+  "entry": "evaluate.py",
+  "args": [
+    "--config",
+    "{config}",
+    "--seed",
+    "{seed}",
+    "--out-dir",
+    "{out_dir}"
+  ],
+  "metrics_file": "{out_dir}/metrics.json",
+  "exclude": ["data/**", "models/**", "*.parquet"],
+  "timeout": 3600
+}

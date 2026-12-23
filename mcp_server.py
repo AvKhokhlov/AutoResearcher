@@ -2,7 +2,7 @@ from functools import lru_cache
 
 from mcp.server.mcpserver import MCPServer
 
-from . import artifacts, memory, profiles, service, stats
+from . import artifacts, memory, profiles, runner, service, stats
 from .config import Settings, load_settings
 from .db import Store
 
@@ -160,6 +160,9 @@ def create_run(
     metadata: dict | None = None,
     finished_at: str | None = None,
     exit_code: int | None = None,
+    request_id: str | None = None,
+    source_digest: str | None = None,
+    config_hash: str | None = None,
 ) -> dict:
     """Register a run (execution) for an experiment before or after executing externally."""
     return service.create_run(
@@ -173,6 +176,9 @@ def create_run(
         metadata=metadata,
         finished_at=finished_at,
         exit_code=exit_code,
+        request_id=request_id,
+        source_digest=source_digest,
+        config_hash=config_hash,
     )
 
 
@@ -186,6 +192,8 @@ def update_run(
     hardware: dict | None = None,
     metadata: dict | None = None,
     command: list | str | None = None,
+    source_digest: str | None = None,
+    config_hash: str | None = None,
 ) -> dict:
     """Update execution data of a run (status, exit_code, environment, etc.)."""
     return service.update_run(
@@ -198,7 +206,63 @@ def update_run(
         hardware=hardware,
         metadata=metadata,
         command=command,
+        source_digest=source_digest,
+        config_hash=config_hash,
     )
+
+
+@mcp.tool()
+def launch_run(
+    experiment_id: str,
+    preset: str | None = None,
+    command: list | str | None = None,
+    seed: int | str | None = None,
+    request_id: str | None = None,
+    repo_root: str | None = None,
+    python_executable: str | None = None,
+    exclude: list[str] | None = None,
+    metrics_file: str | None = None,
+    timeout: float | None = None,
+    env: dict | None = None,
+    metadata: dict | None = None,
+    wait: bool = False,
+) -> dict:
+    """Launch a tracked harness run from a staged source copy and detached worker.
+    Returns promptly unless wait=True. Retrying the same request_id returns the existing run."""
+    return runner.launch_run(
+        _store(),
+        experiment_id,
+        preset=preset,
+        command=command,
+        seed=seed,
+        request_id=request_id,
+        repo_root=repo_root,
+        python_executable=python_executable,
+        exclude=exclude,
+        metrics_file=metrics_file,
+        timeout=timeout,
+        env=env,
+        metadata=metadata,
+        wait=wait,
+    )
+
+
+@mcp.tool()
+def get_run_status(run_id: str) -> dict:
+    """Get run status, runtime heartbeat, log paths and output ingestion state."""
+    return runner.get_run_status(_store(), run_id)
+
+
+@mcp.tool()
+def get_run_logs(run_id: str, tail: int = 100) -> dict:
+    """Read a bounded tail of the run stdout and stderr logs."""
+    return runner.get_run_logs(_store(), run_id, tail)
+
+
+@mcp.tool()
+def stop_run(run_id: str) -> dict:
+    """Cancel a running harness process group and preserve partial diagnostics."""
+    return runner.stop_run(_store(), run_id)
 
 
 @mcp.tool()
@@ -209,7 +273,8 @@ def update_assessment(run_id: str, assessment: str, reason: str | None = None) -
 
 @mcp.tool()
 def get_run(run_id: str) -> dict:
-    """Get a run with its results and artifacts."""
+    """Get a run with its results and artifacts, reconciling a durable completion manifest."""
+    runner.reconcile_run(_store(), run_id)
     return service.get_run(_store(), run_id)
 
 
@@ -226,10 +291,19 @@ def add_result(
     dataset: str | None = None,
     split: str | None = None,
     game: str | None = None,
+    measurement_id: str | None = None,
+    episode: int | str | None = None,
 ) -> dict:
-    """Attach one immutable result (metrics) to a run."""
+    """Attach one immutable result (metrics) to a run; measurement_id makes replay idempotent."""
     return service.add_result(
-        _store(), run_id, metrics, dataset=dataset, split=split, game=game
+        _store(),
+        run_id,
+        metrics,
+        dataset=dataset,
+        split=split,
+        game=game,
+        measurement_id=measurement_id,
+        episode=episode,
     )
 
 
@@ -275,6 +349,72 @@ def list_artifacts(owner_id: str) -> dict:
 def query_parquet(sha256: str, sql: str, limit: int = 100) -> dict:
     """Run a read-only SELECT/WITH query on a parquet artifact; table is exposed as 'data'."""
     return artifacts.query_parquet(_store(), sha256, sql, limit)
+
+
+@mcp.tool()
+def best_experiment(
+    metric: str = "score",
+    root_id: str | None = None,
+    filters: dict | None = None,
+    include_invalid: bool = False,
+    dataset: str | None = None,
+    split: str | None = None,
+    game: str | None = None,
+    aggregation: str | None = None,
+) -> dict:
+    """Return best ranked experiment, run and code reference; candidates show alternatives."""
+    return runner.best_experiment(
+        _store(),
+        metric=metric,
+        root_id=root_id,
+        filters=filters,
+        include_invalid=include_invalid,
+        dataset=dataset,
+        split=split,
+        game=game,
+        aggregation=aggregation,
+    )
+
+
+@mcp.tool()
+def export_code(
+    experiment_id: str | None = None,
+    run_id: str | None = None,
+    destination: str | None = None,
+) -> dict:
+    """Extract a code snapshot for a specific experiment or run (or the latest completed run)."""
+    return runner.export_code(
+        _store(), experiment_id=experiment_id, run_id=run_id, destination=destination
+    )
+
+
+@mcp.tool()
+def compare_source(
+    experiment_id_a: str | None = None,
+    run_id_a: str | None = None,
+    experiment_id_b: str | None = None,
+    run_id_b: str | None = None,
+) -> dict:
+    """Compare source snapshots of two experiments/runs: added, removed and changed files."""
+    return runner.compare_source(
+        _store(),
+        experiment_id_a=experiment_id_a,
+        run_id_a=run_id_a,
+        experiment_id_b=experiment_id_b,
+        run_id_b=run_id_b,
+    )
+
+
+@mcp.tool()
+def list_presets() -> dict:
+    """List target harness presets stored in the external workspace."""
+    return {"items": runner.list_presets(_ctx()[0])}
+
+
+@mcp.tool()
+def reconcile_runs(stale_seconds: float = 30.0) -> dict:
+    """Reconcile stale tracked runs from durable manifests and heartbeats."""
+    return {"items": runner.reconcile_runs(_store(), stale_seconds=stale_seconds)}
 
 
 @mcp.tool()

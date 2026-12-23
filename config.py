@@ -38,6 +38,10 @@ class Settings:
     def extensions_dir(self) -> Path:
         return self.root / "extensions"
 
+    @property
+    def runs_dir(self) -> Path:
+        return self.root / "runs"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.root,
@@ -47,6 +51,7 @@ class Settings:
             self.profiles_dir / "experiments",
             self.reports_dir,
             self.extensions_dir,
+            self.runs_dir,
             self.home / "neo4j",
         ):
             path.mkdir(parents=True, exist_ok=True)

@@ -14,6 +14,8 @@ repository.
 - Markdown research memory, journals and task list outside Git
 - Statistics (`leaderboard`, `compare_experiments`), markdown reports and a Streamlit dashboard
 - Stdio MCP server for OpenCode and other agents
+- Tracked harness launcher (`ar run` / `launch_run`) with staged source copies, detached workers,
+  logs, metrics ingestion, cancellation and recovery
 
 ## Requirements
 
@@ -83,71 +85,119 @@ Dashboard uses `AUTORESEARCH_PROJECT` from the environment.
 
 ## Using AutoResearcher from a developer repository
 
-Keep the target repository independent. In the target repository, configure the AutoResearcher MCP
-server with an absolute interpreter/entry point, the target project name and workspace path.
+Keep the target repository independent. OpenCode's primary coding agent stays in that repository
+and uses AutoResearcher MCP directly; editing code, choosing experiments and running the harness all
+happen in the normal developer loop. A separate tracker subagent is optional for independent
+analysis only.
 
-Example OpenCode configuration (match your OpenCode version's MCP schema; newer versions place
-servers under `mcp.servers` and use `disabled`):
+Configure the AutoResearcher MCP server in the target repository with an absolute command and
+explicit project environment. Match your installed OpenCode version's MCP schema (newer versions
+place servers under `mcp.servers` and use `disabled`; older versions accept `mcp.<name>`):
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "autoresearch": {
-      "type": "local",
-      "command": ["/path/to/AutoResearcher/.venv/bin/autoresearch-mcp"],
-      "environment": {
-        "AUTORESEARCH_HOME": "/path/to/external-workspace",
-        "AUTORESEARCH_PROJECT": "my-project",
-        "NEO4J_URI": "bolt://localhost:7687",
-        "NEO4J_USER": "neo4j",
-        "NEO4J_PASSWORD": "autoresearch"
-      },
-      "enabled": true
+    "servers": {
+      "autoresearch": {
+        "type": "local",
+        "command": ["/path/to/AutoResearcher/.venv/bin/autoresearch-mcp"],
+        "environment": {
+          "AUTORESEARCH_HOME": "/path/to/external-workspace",
+          "AUTORESEARCH_PROJECT": "my-project",
+          "NEO4J_URI": "bolt://localhost:7687",
+          "NEO4J_USER": "neo4j",
+          "NEO4J_PASSWORD": "autoresearch"
+        }
+      }
     }
   }
 }
 ```
 
-The MCP server reads `AUTORESEARCH_PROJECT` at process start. Use a separate server entry for each
+The MCP server reads `AUTORESEARCH_PROJECT` at process start. Use a separate server entry per
 project or restart the agent after changing projects. Initialize that project once with
 `AUTORESEARCH_PROJECT=my-project .venv/bin/ar init`.
 
-### Tracker subagent
+Add a short rule to the target repository's `AGENTS.md`:
 
-This repository includes a recording subagent at `.opencode/agents/experiment-tracker.md`. OpenCode
-discovers `.opencode/agents/` from the directory where it runs upward, so:
+> For research tasks read the relevant AutoResearcher context and parent experiment before editing.
+> Use normal development tools. When asked to evaluate, create or reuse the experiment, record a
+> pending run or launch the tracked harness preset, snapshot source, and record the actual exit
+> status, logs and per-game metrics. Report experiment and run IDs. Never treat record creation as
+> proof of execution.
 
-- When OpenCode runs in **AutoResearcher**, the subagent is discovered automatically.
-- When OpenCode runs in your **developer/gaming repository**, copy it there or install it globally:
+### Finding an experiment and getting its code
 
-```bash
-mkdir -p /path/to/target-repo/.opencode/agents
-cp /path/to/AutoResearcher/.opencode/agents/experiment-tracker.md \
-  /path/to/target-repo/.opencode/agents/
+The primary agent workflow supports both the best ranked experiment and an explicitly specified
+experiment/run:
 
-# or globally for all projects:
-mkdir -p ~/.config/opencode/agents
-cp /path/to/AutoResearcher/.opencode/agents/experiment-tracker.md \
-  ~/.config/opencode/agents/
+1. `leaderboard` / `best_experiment(metric=...)` finds the best experiment and returns candidate
+   rows, the best run and its code artifact.
+2. To use another experiment or run directly, call
+   `export_code(experiment_id="...")` or `export_code(run_id="...")`. The snapshot is extracted to
+   `destination` or the external workspace and returns the extracted path and file list.
+3. `compare_source(experiment_id_a=..., experiment_id_b=...)` (or `run_id_a/run_id_b`) reports added,
+   removed and changed source files against another snapshot.
+4. Edit the target repository with OpenCode's normal tools, create a derived experiment
+   (`create_experiment` with `parents`, `overrides`, `hypothesis`, `motivation`) and launch the
+   evaluation.
+5. Compare with `compare_experiments`, `leaderboard`, `generate_report` and update memory.
+
+### Tracked harness runs
+
+A harness preset belongs to the target project and describes how to execute it. Store presets in
+the external workspace under `profiles/harnesses/<name>.json` (or pass a preset file path). See
+`examples/harness.json`:
+
+```json
+{
+  "id": "four_games",
+  "repo_root": "/path/to/target/repo",
+  "python": "/path/to/target/venv/bin/python",
+  "entry": "evaluate.py",
+  "args": ["--config", "{config}", "--seed", "{seed}", "--out-dir", "{out_dir}"],
+  "metrics_file": "{out_dir}/metrics.json",
+  "exclude": ["data/**", "models/**", "*.parquet"],
+  "timeout": 3600
+}
 ```
 
-Optionally add a short delegation rule to the target repository's `AGENTS.md`:
+Command templates support `{python}`, `{config}`, `{seed}`, `{out_dir}`, `{run_id}`,
+`{experiment_id}`, `{repo}`, `{staged_repo}` and `{metrics_file}` placeholders.
 
-> When running an experiment or evaluation, record it in AutoResearcher via MCP tools (or delegate
-> recording to the `experiment-tracker` subagent): create/derive the experiment, create a run before
-> launching the harness, finalize the run with status/exit code, add per-game results, attach logs
-> and artifacts, and preserve failed runs.
+```bash
+ar run <experiment-id> --preset four_games --seed 42 --request-id exp42_seed42_attempt1
+ar run-status <run-id>
+ar run-logs <run-id> --tail 100
+ar stop <run-id>
+```
+
+MCP equivalents: `launch_run`, `get_run_status`, `get_run_logs`, `stop_run`, `list_presets`. A
+tracked launch:
+
+- reserves a pending run and records the resolved config, `config_hash`, git revision and
+  `source_digest`
+- stages a copy of the source tree (including uncommitted/new files, excluding caches, secrets,
+  weights/logs and preset excludes), archives that staged copy and executes from it
+- streams stdout/stderr to the run directory outside the source tree
+- ingests `metrics.json` records (simple dict or records with `measurement_id`, `game`, `dataset`,
+  `split`, `episode`, `metrics`) idempotently by run + measurement ID
+- distinguishes process exit success from missing/malformed metrics (`metrics_status` and
+  `evaluation_complete` metadata)
+- preserves failed/interrupted runs and diagnostics
+- uses a detached worker with heartbeat/completion manifest so status can be retrieved after
+  reconnecting; retries with the same `request_id` return the existing run without launching again
 
 Example prompts to the developer agent:
 
-- *“Record this as a new derived experiment from `baseline` overriding the system prompt. Start a run with seed 42 and snapshot the repository code.”*
-- *“Mark that run completed with exit code 0, add the per-game scores, attach the log and parquet telemetry, and update the experiment conclusions.”*
-- *“Compare the last experiment against the baseline, generate a report, and update research memory.”*
+- *“Take the best experiment by `score` on the four games, export its code, and implement a controller that thrusts between shots.”*
+- *“Derive a child experiment from that experiment with the prompt override, launch the `four_games` preset with seed 42, and report the run ID.”*
+- *“Wait for the run, compare measured scores on matched games against the baseline, and update research memory.”*
+- *“Actually use experiment `exp_004`, not the best one — export its code and launch a rerun with request ID `exp_004_retry_1`.”*
 
-The tracker subagent records evidence through MCP only; the main developer agent still executes
-and reasons about the harness. Failed/interrupted runs are preserved, completed execution fields
-are immutable, and artifacts are deduplicated by content hash.
+Failed/interrupted runs are preserved, completed execution fields are immutable, and artifacts are
+deduplicated by content hash.
 
 ## Configuration inheritance
 

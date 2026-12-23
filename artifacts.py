@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import mimetypes
 import os
+import shutil
 import stat
 import tarfile
 import tempfile
@@ -368,6 +369,91 @@ def list_artifacts(store: Store, owner_id: str) -> list[dict]:
         result.append(item)
     return result
 
+
+
+def archive_manifest(store: Store, sha256: str) -> dict:
+    info = get_artifact_info(store, sha256)
+    path = Path(info["abs_path"])
+    if not path.exists():
+        raise FileNotFoundError(path)
+    manifest = {}
+    with tarfile.open(path, "r:gz") as tar:
+        for member in tar.getmembers():
+            name = member.name.rstrip("/")
+            if not name or name == "." or member.isdir():
+                continue
+            if member.issym():
+                manifest[name] = {"type": "symlink", "target": member.linkname}
+            elif member.isfile():
+                digest = hashlib.sha256()
+                handle = tar.extractfile(member)
+                if handle is None:
+                    continue
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                manifest[name] = {
+                    "type": "file",
+                    "size": member.size,
+                    "sha256": digest.hexdigest(),
+                }
+    return manifest
+
+
+def extract_archive(store: Store, sha256: str, destination: str | Path) -> dict:
+    info = get_artifact_info(store, sha256)
+    fmt = (info.get("format") or "").lower()
+    if "tar" not in fmt:
+        raise ValueError(f"Artifact is not a tar archive: {info.get('format')}")
+    path = Path(info["abs_path"])
+    if not path.exists():
+        raise FileNotFoundError(path)
+    dest = Path(destination).expanduser().resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    files = []
+    with tarfile.open(path, "r:gz") as tar:
+        for member in tar.getmembers():
+            name = member.name.rstrip("/")
+            if not name or name == ".":
+                continue
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe archive member path: {member.name!r}")
+            target = dest / rel
+            if dest != target.resolve() and dest not in target.resolve().parents:
+                raise ValueError(f"Archive member escapes destination: {member.name!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if member.issym():
+                link_name = member.linkname
+                link_target = (target.parent / link_name).resolve()
+                if Path(link_name).is_absolute() or (
+                    dest != link_target and dest not in link_target.parents
+                ):
+                    raise ValueError(
+                        f"Unsafe symlink target in archive: {member.name!r} -> {link_name!r}"
+                    )
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(link_name, target)
+                files.append(name)
+            elif member.isfile():
+                handle = tar.extractfile(member)
+                if handle is None:
+                    continue
+                with handle, target.open("wb") as output:
+                    shutil.copyfileobj(handle, output)
+                mode = member.mode & 0o777
+                if mode:
+                    os.chmod(target, mode)
+                files.append(name)
+    return {
+        "sha256": sha256,
+        "artifact": info,
+        "destination": str(dest),
+        "files": files,
+    }
 
 def _jsonable(value):
     if isinstance(value, Decimal):

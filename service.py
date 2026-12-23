@@ -1,3 +1,4 @@
+import hashlib
 import json
 import uuid
 
@@ -525,7 +526,15 @@ def search_experiments(
         "limit": max(1, min(int(limit), 500)),
     }
     clauses = ["e.project = $project"]
-    allowed = {"status", "theme", "model_name", "model_type", "quantization", "algorithm"}
+    allowed = {
+        "status",
+        "theme",
+        "model_name",
+        "model_type",
+        "quantization",
+        "algorithm",
+        "config_hash",
+    }
     for key in allowed:
         value = filters.get(key)
         if value is not None:
@@ -633,6 +642,20 @@ def get_config_diff(store: Store, id_a: str, id_b: str) -> list[dict]:
     return changes
 
 
+def get_run_by_request_id(store: Store, request_id: str) -> dict | None:
+    rows = store.read(
+        """
+        MATCH (r:Run {project: $project, request_id: $request_id})
+        RETURN r.id AS id ORDER BY r.created_at LIMIT 1
+        """,
+        project=store.settings.project,
+        request_id=request_id,
+    )
+    if not rows:
+        return None
+    return get_run(store, rows[0]["id"])
+
+
 def create_run(
     store: Store,
     experiment_id: str,
@@ -646,61 +669,99 @@ def create_run(
     finished_at: str | None = None,
     exit_code: int | None = None,
     run_id: str | None = None,
+    request_id: str | None = None,
+    source_digest: str | None = None,
+    config_hash: str | None = None,
 ) -> dict:
     if status not in RUN_STATUSES:
         raise ValueError(f"status must be one of {sorted(RUN_STATUSES)}")
     _require_experiment(store, experiment_id)
+    if request_id is not None:
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("request_id must be a non-empty string")
+        existing = get_run_by_request_id(store, request_id)
+        if existing is not None:
+            if existing["experiment_id"] != experiment_id:
+                raise ValueError(
+                    f"request_id {request_id!r} already belongs to experiment "
+                    f"{existing['experiment_id']!r}"
+                )
+            return existing
+        if run_id is None:
+            digest = hashlib.sha256(
+                f"{store.settings.project}:{request_id}".encode("utf-8")
+            ).hexdigest()
+            run_id = "run_" + digest[:12]
     run_id = validate_id(run_id, "run id") if run_id else "run_" + uuid.uuid4().hex[:8]
     uid = _run_uid(store, run_id)
-    if store.read("MATCH (r:Run {uid: $uid}) RETURN r.uid LIMIT 1", uid=uid):
+    existing_by_uid = store.read(
+        "MATCH (r:Run {uid: $uid}) RETURN properties(r) AS r LIMIT 1", uid=uid
+    )
+    if existing_by_uid:
+        if request_id and existing_by_uid[0]["r"].get("request_id") == request_id:
+            return get_run(store, run_id)
         raise ValueError(f"Run already exists: {run_id}")
-    started = started_at or now()
-    with store.transaction() as tx:
-        store.write(
-            """
-            CREATE (r:Run {
-                uid: $uid, project: $project, id: $id, experiment_id: $experiment_id,
-                command_json: $command_json, seed: $seed, status: $status,
-                assessment: 'unverified', assessment_history_json: '[]',
-                git_commit: $git_commit, hardware_json: $hardware_json,
-                metadata_json: $metadata_json, started_at: $started_at,
-                finished_at: $finished_at, exit_code: $exit_code,
-                created_at: $now, updated_at: $now
-            })
-            """,
-            tx=tx,
-            uid=uid,
-            project=store.settings.project,
-            id=run_id,
-            experiment_id=experiment_id,
-            command_json=canonical_json(command or []),
-            seed=seed,
-            status=status,
-            git_commit=git_commit,
-            hardware_json=canonical_json(hardware or {}),
-            metadata_json=canonical_json(metadata or {}),
-            started_at=started,
-            finished_at=finished_at,
-            exit_code=exit_code,
-            now=now(),
-        )
-        rows = store.write(
-            """
-            MATCH (e:Experiment {uid: $experiment_uid})
-            MATCH (r:Run {uid: $run_uid})
-            MERGE (e)-[:HAS_RUN]->(r)
-            RETURN count(DISTINCT e.uid) AS matched_owner,
-                   count(DISTINCT r.uid) AS matched_run
-            """,
-            tx=tx,
-            experiment_uid=_experiment_uid(store, experiment_id),
-            run_uid=uid,
-        )
-        matched = rows[0] if rows else {}
-        if matched.get("matched_owner") != 1 or matched.get("matched_run") != 1:
-            raise ValueError(
-                f"Cannot link run {run_id} to missing experiment {experiment_id}"
+    started = started_at if started_at is not None else (
+        None if status == "pending" else now()
+    )
+    try:
+        with store.transaction() as tx:
+            store.write(
+                """
+                CREATE (r:Run {
+                    uid: $uid, project: $project, id: $id, experiment_id: $experiment_id,
+                    command_json: $command_json, seed: $seed, status: $status,
+                    assessment: 'unverified', assessment_history_json: '[]',
+                    git_commit: $git_commit, hardware_json: $hardware_json,
+                    metadata_json: $metadata_json, started_at: $started_at,
+                    finished_at: $finished_at, exit_code: $exit_code,
+                    request_id: $request_id, source_digest: $source_digest,
+                    config_hash: $config_hash,
+                    created_at: $now, updated_at: $now
+                })
+                """,
+                tx=tx,
+                uid=uid,
+                project=store.settings.project,
+                id=run_id,
+                experiment_id=experiment_id,
+                command_json=canonical_json(command or []),
+                seed=seed,
+                status=status,
+                git_commit=git_commit,
+                hardware_json=canonical_json(hardware or {}),
+                metadata_json=canonical_json(metadata or {}),
+                started_at=started,
+                finished_at=finished_at,
+                exit_code=exit_code,
+                request_id=request_id,
+                source_digest=source_digest,
+                config_hash=config_hash,
+                now=now(),
             )
+            rows = store.write(
+                """
+                MATCH (e:Experiment {uid: $experiment_uid})
+                MATCH (r:Run {uid: $run_uid})
+                MERGE (e)-[:HAS_RUN]->(r)
+                RETURN count(DISTINCT e.uid) AS matched_owner,
+                       count(DISTINCT r.uid) AS matched_run
+                """,
+                tx=tx,
+                experiment_uid=_experiment_uid(store, experiment_id),
+                run_uid=uid,
+            )
+            matched = rows[0] if rows else {}
+            if matched.get("matched_owner") != 1 or matched.get("matched_run") != 1:
+                raise ValueError(
+                    f"Cannot link run {run_id} to missing experiment {experiment_id}"
+                )
+    except Exception:
+        if request_id:
+            existing = get_run_by_request_id(store, request_id)
+            if existing is not None and existing["experiment_id"] == experiment_id:
+                return existing
+        raise
     return get_run(store, run_id)
 
 
@@ -715,6 +776,8 @@ def update_run(
     hardware: dict | None = None,
     metadata: dict | None = None,
     command: list | str | None = None,
+    source_digest: str | None = None,
+    config_hash: str | None = None,
 ) -> dict:
     if status is not None and status not in RUN_STATUSES:
         raise ValueError(f"status must be one of {sorted(RUN_STATUSES)}")
@@ -737,6 +800,10 @@ def update_run(
         props["metadata_json"] = canonical_json(metadata)
     if command is not None:
         props["command_json"] = canonical_json(command)
+    if source_digest is not None:
+        props["source_digest"] = source_digest
+    if config_hash is not None:
+        props["config_hash"] = config_hash
     uid = _run_uid(store, run_id)
     token = uuid.uuid4().hex
     with store.driver.session() as session:
@@ -850,10 +917,55 @@ def add_result(
     dataset: str | None = None,
     split: str | None = None,
     game: str | None = None,
+    measurement_id: str | None = None,
+    episode: int | str | None = None,
 ) -> dict:
     if not isinstance(metrics, dict) or not metrics:
         raise ValueError("metrics must be a non-empty mapping")
+    if measurement_id is not None:
+        if not isinstance(measurement_id, str) or not measurement_id.strip():
+            raise ValueError("measurement_id must be a non-empty string")
     _require_run(store, run_id)
+    if measurement_id is not None:
+        digest = hashlib.sha256(
+            f"{run_id}:{measurement_id}".encode("utf-8")
+        ).hexdigest()
+        result_id = "res_" + digest[:12]
+        uid = _uid(store, result_id)
+        metric_props = {}
+        for key, value in metrics.items():
+            if isinstance(value, (bool, int, float, str)):
+                metric_props[safe_metric_key(key)] = value
+        store.write(
+            """
+            MATCH (r:Run {uid: $run_uid})
+            MERGE (s:Result {uid: $uid})
+            SET s.project = $project, s.id = $id, s.run_id = $run_id,
+                s.dataset = $dataset, s.split = $split, s.game = $game,
+                s.episode = $episode, s.measurement_id = $measurement_id,
+                s.metrics_json = $metrics_json,
+                s.created_at = coalesce(s.created_at, $now)
+            SET s += $metric_props
+            MERGE (r)-[:HAS_RESULT]->(s)
+            """,
+            run_uid=_run_uid(store, run_id),
+            uid=uid,
+            project=store.settings.project,
+            id=result_id,
+            run_id=run_id,
+            dataset=dataset,
+            split=split,
+            game=game,
+            episode=episode,
+            measurement_id=measurement_id,
+            metrics_json=canonical_json(metrics),
+            metric_props=metric_props,
+            now=now(),
+        )
+        rows = store.read(
+            "MATCH (s:Result {uid: $uid}) RETURN properties(s) AS s LIMIT 1", uid=uid
+        )
+        return _decode_result(rows[0]["s"])
     result_id = "res_" + uuid.uuid4().hex[:8]
     metric_props = {}
     for key, value in metrics.items():
@@ -865,7 +977,7 @@ def add_result(
         MATCH (r:Run {uid: $run_uid})
         CREATE (s:Result {
             uid: $uid, project: $project, id: $id, run_id: $run_id,
-            dataset: $dataset, split: $split, game: $game,
+            dataset: $dataset, split: $split, game: $game, episode: $episode,
             metrics_json: $metrics_json, created_at: $now
         })
         SET s += $metric_props
@@ -879,6 +991,7 @@ def add_result(
         dataset=dataset,
         split=split,
         game=game,
+        episode=episode,
         metrics_json=canonical_json(metrics),
         metric_props=metric_props,
         now=now(),

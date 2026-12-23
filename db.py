@@ -98,6 +98,7 @@ class Store:
                 "CREATE INDEX experiment_project IF NOT EXISTS "
                 "FOR (n:Experiment) ON (n.project)",
                 "CREATE INDEX run_project IF NOT EXISTS FOR (n:Run) ON (n.project)",
+                "CREATE INDEX run_request IF NOT EXISTS FOR (n:Run) ON (n.request_id)",
             ]
         )
         with self.driver.session() as session:

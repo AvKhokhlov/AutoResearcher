@@ -112,7 +112,20 @@ Before running a harness/evaluation:
 4. Optionally `snapshot_code(run_id, repo_path)` before execution so the archived code matches the
    executed code.
 
-During/after execution (the developer agent runs the scripts itself):
+Tracked launch path (recommended for repeatable evaluation):
+
+1. Define or reuse a harness preset (`profiles/harnesses/<name>.json`) or pass an explicit command
+   template with `{python}`, `{config}`, `{seed}`, `{out_dir}`, `{run_id}` placeholders.
+2. Call `launch_run(experiment_id, preset=..., seed=..., request_id=...)`; retries with the same
+   `request_id` return the existing run. Use a fresh `request_id` for a deliberate rerun.
+3. Poll `get_run_status(run_id)` and `get_run_logs(run_id, tail=...)`; use `stop_run(run_id)` to
+   cancel. The launcher executes from a staged source copy, archives that copy, records
+   `source_digest`/`config_hash`, captures stdout/stderr, and ingests `metrics.json` records
+   idempotently.
+4. For externally executed runs, continue to use `create_run` / `update_run` / `add_result`
+   manually as before.
+
+Manual registration path (the developer agent runs the scripts itself):
 
 1. Finalize the run with
    `update_run(run_id, status=..., exit_code=..., finished_at=..., metadata=...)`; failed and
@@ -129,30 +142,52 @@ During/after execution (the developer agent runs the scripts itself):
    `RESEARCH_STATE.md` and task statuses, update relevant `knowledge/*.md`, and call
    `generate_report(root_id)` when a synthesis is needed.
 
-## Consumer repository / OpenCode subagent setup
+## Consumer repository and primary OpenCode agent setup
 
-AutoResearcher can act as a tracking slave for a developer agent working in another repository
-(for example, a harness-driven gaming-agent project). The target repository stays independent; its
-agent executes commands and calls AutoResearcher MCP tools to record evidence.
+AutoResearcher is designed to be used directly by OpenCode's primary coding agent in the target
+repository. The agent edits code normally, uses AutoResearcher MCP tools directly, and launches
+tracked runs through `launch_run` / `ar run`. No tracker subagent is required for the main loop.
+An independent analysis subagent or OpenCode skill remains optional.
 
 1. Install this repository in a stable virtual environment:
    `pip install -e /path/to/AutoResearcher`.
 2. Ensure Neo4j is running (`ar up`) and initialize the target project once with the desired
    `AUTORESEARCH_PROJECT` (`ar init`).
 3. In the target repository, add an MCP server entry to its OpenCode configuration with an absolute
-   command/interpreter, the target project name and external workspace path. The MCP server reads
-   `AUTORESEARCH_PROJECT` at process start; use a separate entry or restart for a different
-   project.
-4. Copy `.opencode/agents/experiment-tracker.md` from this repository into the target repository's
-   `.opencode/agents/` directory, or into `~/.config/opencode/agents/` for global use. OpenCode
-   discovers project `.opencode` directories from the working directory upward, not from another
-   nested repository, so placing it only in AutoResearcher does not make it visible when OpenCode
-   runs in the target repository.
-5. Optionally add a short recording rule to the target repository's `AGENTS.md` so the main agent
-   delegates recording to the `experiment-tracker` subagent or calls the MCP tools directly.
-6. Ask the developer agent naturally to record experiments/runs/results/artifacts, compare
-   experiments and generate reports. The tracker subagent should only record via MCP; the main
-   developer agent remains responsible for running the harness.
+   command (`/path/to/AutoResearcher/.venv/bin/autoresearch-mcp`), the target project name and
+   external workspace path. The MCP server reads `AUTORESEARCH_PROJECT` at process start; use a
+   separate entry or restart for a different project. Check the installed OpenCode version's MCP
+   schema (`mcp.servers` in newer versions; older configs use `mcp.<name>`).
+4. Add a short rule to the target repository's `AGENTS.md`:
+   > For research tasks read the relevant AutoResearcher context and parent experiment before
+   > editing. Use normal development tools. When asked to evaluate, create or reuse the experiment,
+   > launch the tracked preset/command, and report the experiment and run IDs. Never treat record
+   > creation as proof of execution.
+5. Put target harness presets in the external workspace at
+   `profiles/harnesses/<name>.json` (or pass a preset path / explicit `command`). See
+   `examples/harness.json` and the README.
+6. The primary agent workflow is:
+   - read context, lineage and results; find the best experiment with `best_experiment` (or choose an
+     explicit experiment/run specified by the researcher)
+   - retrieve code with `export_code(experiment_id=...)` or `export_code(run_id=...)`; optionally
+     inspect differences with `compare_source(...)`
+   - edit code/functionality in the target repository
+   - create a derived experiment with explicit `parents`, `overrides`, `hypothesis` and `motivation`
+   - call `launch_run(experiment_id, preset=..., seed=..., request_id=...)` (or `ar run`) — this
+     creates the pending run, stages source, archives it, and runs the harness from that staged copy
+     in a detached worker
+   - poll with `get_run_status` / `get_run_logs`; compare with `leaderboard` / `compare_experiments`;
+     update assessment, experiment notes and research memory
+
+## Experiment/code retrieval
+
+- `best_experiment(metric=..., game=..., dataset=..., split=...)` returns the top ranked experiment,
+  best run, code artifact and candidate alternatives.
+- `export_code(experiment_id=..., run_id=..., destination=...)` extracts the specific experiment or
+  run code snapshot; a specific experiment/run always takes precedence over a leaderboard choice.
+- `compare_source(experiment_id_a=..., run_id_a=..., experiment_id_b=..., run_id_b=...)` reports
+  added/removed/changed source files between snapshots. Treat source changes as a reason to inspect
+  behavior, not as automatic experiment forking.
 
 ## Rules
 
