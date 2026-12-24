@@ -58,16 +58,17 @@ def _tool(name: str):
 
 
 @lru_cache(maxsize=1)
-def _ctx() -> tuple[Settings, Store]:
+def _settings() -> Settings:
     settings = load_settings()
     settings.ensure_dirs()
-    store = Store(settings)
-    store.init_schema()
-    return settings, store
+    return settings
 
 
+@lru_cache(maxsize=1)
 def _store() -> Store:
-    return _ctx()[1]
+    store = Store(_settings())
+    store.init_schema()
+    return store
 
 
 @_tool("list_profiles")
@@ -523,7 +524,7 @@ def compare_source(
 @_tool("list_presets")
 def list_presets() -> dict:
     """List target harness presets stored in the external workspace."""
-    return {"items": runner.list_presets(_ctx()[0])}
+    return {"items": runner.list_presets(_settings())}
 
 
 @_tool("reconcile_runs")
@@ -687,37 +688,37 @@ def generate_report(root_id: str) -> dict:
 @_tool("get_research_context")
 def get_research_context(experiment_id: str | None = None, max_chars: int = 15000) -> str:
     """Read working memory, relevant experiment notes and open tasks."""
-    return memory.get_research_context(_ctx()[0], experiment_id, max_chars)
+    return memory.get_research_context(_settings(), experiment_id, max_chars)
 
 
 @_tool("list_memory")
 def list_memory() -> dict:
     """List markdown/text memory files in the external workspace."""
-    return {"items": memory.list_memory(_ctx()[0])}
+    return {"items": memory.list_memory(_settings())}
 
 
 @_tool("read_memory")
 def read_memory(path: str = "RESEARCH_STATE.md") -> str:
     """Read a memory file (e.g. RESEARCH_STATE.md, experiments/<id>.md, knowledge/*.md)."""
-    return memory.read_memory(_ctx()[0], path)
+    return memory.read_memory(_settings(), path)
 
 
 @_tool("write_memory")
 def write_memory(path: str, content: str) -> str:
     """Write a memory file (overwrites it)."""
-    return memory.write_memory(_ctx()[0], path, content)
+    return memory.write_memory(_settings(), path, content)
 
 
 @_tool("add_task")
 def add_task(title: str, details: str = "", experiment_id: str | None = None) -> dict:
     """Add a task to the project's task list."""
-    return memory.add_task(_ctx()[0], title, details, experiment_id)
+    return memory.add_task(_settings(), title, details, experiment_id)
 
 
 @_tool("list_tasks")
 def list_tasks(status: str | None = None) -> dict:
     """List tasks, optionally filtered by status (todo, in_progress, done, cancelled)."""
-    return {"items": memory.list_tasks(_ctx()[0], status)}
+    return {"items": memory.list_tasks(_settings(), status)}
 
 
 @_tool("update_task")
@@ -728,7 +729,7 @@ def update_task(
     details: str | None = None,
 ) -> dict:
     """Update task status/title/details."""
-    return memory.update_task(_ctx()[0], task_id, status=status, title=title, details=details)
+    return memory.update_task(_settings(), task_id, status=status, title=title, details=details)
 
 
 def main() -> None:

@@ -34,6 +34,15 @@ RESEARCH_TOOLS = {
 }
 
 
+def _env(profile: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    if profile is None:
+        env.pop("AUTORESEARCH_MCP_PROFILE", None)
+    else:
+        env["AUTORESEARCH_MCP_PROFILE"] = profile
+    return env
+
+
 def _server_params(profile: str | None):
     repo_root = Path(__file__).resolve().parents[2] / "src" / "autoresearch"
     bootstrap = (
@@ -50,15 +59,24 @@ def _server_params(profile: str | None):
         "from autoresearch.mcp_server import main\n"
         "sys.exit(main())\n"
     )
-    env = os.environ.copy()
-    if profile is None:
-        env.pop("AUTORESEARCH_MCP_PROFILE", None)
-    else:
-        env["AUTORESEARCH_MCP_PROFILE"] = profile
     return StdioServerParameters(
         command=sys.executable,
         args=["-c", bootstrap, str(repo_root)],
-        env=env,
+        env=_env(profile),
+    )
+
+
+def _module_server_params(profile: str | None, env: dict[str, str] | None = None):
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    server_env = dict(env) if env is not None else _env(profile)
+    existing = server_env.get("PYTHONPATH")
+    server_env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{existing}" if existing else str(src_root)
+    )
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "autoresearch.mcp_server"],
+        env=server_env,
     )
 
 
@@ -101,5 +119,59 @@ def test_mcp_unknown_profile_rejected():
             async with stdio_client(_server_params("bogus")) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
+
+    asyncio.run(run())
+
+
+def test_mcp_module_entrypoint_starts_server():
+    async def run():
+        params = _module_server_params("research")
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = [tool.name for tool in (await session.list_tools()).tools]
+                assert set(tools) == RESEARCH_TOOLS
+
+    asyncio.run(run())
+
+
+def test_mcp_memory_and_task_tools_work_without_database(tmp_path):
+    async def run():
+        env = os.environ.copy()
+        env.update(
+            {
+                "AUTORESEARCH_HOME": str(tmp_path / "home"),
+                "AUTORESEARCH_PROJECT": "test_mcp_memory",
+                "AUTORESEARCH_MCP_PROFILE": "full",
+                "NEO4J_URI": "bolt://127.0.0.1:1",
+            }
+        )
+        params = _module_server_params(None, env)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                context = await session.call_tool("get_research_context", {})
+                assert not context.is_error
+                written = await session.call_tool(
+                    "write_memory",
+                    {"path": "experiments/exp1.md", "content": "note"},
+                )
+                assert not written.is_error
+                read = await session.call_tool(
+                    "read_memory", {"path": "experiments/exp1.md"}
+                )
+                assert not read.is_error
+                assert "note" in "".join(
+                    getattr(item, "text", "") for item in read.content
+                )
+                added = await session.call_tool("add_task", {"title": "task"})
+                assert not added.is_error
+                tasks = await session.call_tool("list_tasks", {})
+                assert not tasks.is_error
+                assert "task" in "".join(
+                    getattr(item, "text", "") for item in tasks.content
+                )
+                presets = await session.call_tool("list_presets", {})
+                assert not presets.is_error
 
     asyncio.run(run())
