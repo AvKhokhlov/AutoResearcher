@@ -400,6 +400,15 @@ def _chat_sidebar(settings):
     active = st.session_state.get("chat_session_id")
     registry_path = _chat_registry_path(settings)
     registered = opencode_chat.load_session_registry(registry_path)
+    if "chat_session_initialized" not in st.session_state:
+        st.session_state["chat_session_initialized"] = True
+        if not active and registered:
+            recent = opencode_chat.list_sessions(
+                repo_root, limit=1, allowed_ids=registered
+            )
+            if recent:
+                active = recent[0]["id"]
+                st.session_state["chat_session_id"] = active
     if active and active not in registered:
         st.session_state.pop("chat_session_id", None)
         active = None
@@ -524,6 +533,7 @@ def _chat_dock(settings, model):
                 "reasoning": {},
                 "tools": [],
                 "tools_summary": [],
+                "registered_session": active,
             }
             with live_area:
                 with st.chat_message("user"):
@@ -538,6 +548,15 @@ def _chat_dock(settings, model):
                     def on_event(event):
                         kind = event.get("type")
                         part = event.get("part") or {}
+                        event_session = event.get("sessionID")
+                        if (
+                            event_session
+                            and event_session != state.get("registered_session")
+                        ):
+                            opencode_chat.register_session(
+                                _chat_registry_path(settings), event_session
+                            )
+                            state["registered_session"] = event_session
                         if kind == "reasoning" and part.get("text"):
                             event_key = part.get("id") or str(len(state["reasoning"]))
                             state["reasoning"][event_key] = str(part["text"])
