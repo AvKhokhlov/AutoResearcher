@@ -4,9 +4,33 @@
     "servers": {
       "autoresearch": {
         "type": "local",
-        "command": ["./.venv/bin/python", "-m", "autoresearch.mcp_server"],
+        "command": [
+          "./.venv/bin/python",
+          "-m",
+          "autoresearch.mcp_server"
+        ],
         "disabled": false
       }
+    }
+  },
+  "permission": {
+    "external_directory": {
+      "/home/alexander/kaggle/GGA": "allow",
+      "/home/alexander/kaggle/GGA/*": "allow",
+      "/home/alexander/kaggle/GGA/**": "allow",
+      "/home/alexander/kaggle/*": "allow",
+      "/home/alexander/kaggle/**": "allow",
+      "/home/alexander/.autoresearch": "allow",
+      "/home/alexander/.autoresearch/*": "allow",
+      "/home/alexander/.autoresearch/**": "allow",
+      "/tmp": "allow",
+      "/tmp/*": "allow",
+      "/tmp/**": "allow",
+      "/home/alexander/projects/AutoResearcher": "allow",
+      "/home/alexander/projects/AutoResearcher/*": "allow",
+      "/home/alexander/projects/AutoResearcher/**": "allow",
+      "/home/alexander/projects/*": "allow",
+      "/home/alexander/projects/**": "allow"
     }
   }
 }

@@ -30,7 +30,11 @@ Compatibility shim modules at `src/autoresearch/` keep legacy flat imports worki
 editable after layout changes. OpenCode is the chat client for research interaction; the dashboard
 also provides a dark left chat-history sidebar and a collapsible bottom chat dock (above the sidebar
 in z-order) with conversation/input and live thinking/tool streaming backed by the shared OpenCode
-session store.
+session store. Dashboard chat uses a per-message timeout from
+`AUTORESEARCH_CHAT_TIMEOUT_SECONDS` (default `24h`), surfaces tool/permission failures explicitly,
+and polls the shared OpenCode session store for live thinking/tool updates and recent-activity
+history ordering; the sidebar shows only dashboard-owned sessions recorded in
+`dashboards/chat_sessions.json`.
 
 ## Install and run
 

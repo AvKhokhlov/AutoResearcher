@@ -306,6 +306,8 @@ def _render_message(message, reasoning_expanded=False):
             st.markdown(message["text"])
         if message.get("error"):
             st.error(message["error"])
+        if message.get("tool_errors"):
+            st.error("\n".join(message["tool_errors"]))
         if message.get("reasoning"):
             with st.expander("Thinking", expanded=reasoning_expanded):
                 st.markdown(message["reasoning"])
@@ -326,10 +328,59 @@ def _new_chat():
 def _open_chat_session(session_id):
     st.session_state["chat_session_id"] = session_id
     st.session_state["chat_open"] = True
+    st.rerun()
 
 
 def _toggle_chat():
     st.session_state["chat_open"] = not st.session_state.get("chat_open", True)
+
+
+def _chat_registry_path(settings):
+    return settings.root / "dashboards" / "chat_sessions.json"
+
+
+@st.fragment(run_every=2.0)
+def _chat_history_fragment(repo_root, active, registry_path):
+    registered = opencode_chat.load_session_registry(registry_path)
+    sessions = opencode_chat.list_sessions(repo_root, allowed_ids=registered)
+    session_ids = [item["id"] for item in sessions]
+    titles = {item["id"]: item["title"] for item in sessions}
+    times = {
+        item["id"]: item.get("updated") or item.get("created") for item in sessions
+    }
+    if not session_ids:
+        st.caption("No chats yet.")
+        return
+    with st.container(height=260, border=False, gap="small"):
+        for session_id in session_ids:
+            title = str(titles.get(session_id) or session_id)
+            timestamp = times.get(session_id)
+            if timestamp:
+                moment = datetime.fromtimestamp(float(timestamp) / 1000.0)
+                time_label = moment.strftime("%H:%M")
+                if moment.date() != datetime.now().date():
+                    time_label = moment.strftime("%m-%d %H:%M")
+            else:
+                time_label = "--:--"
+            label_prefix = f"{time_label}  "
+            available = 44 - len(label_prefix)
+            short_title = (
+                title
+                if len(title) <= available
+                else title[: max(1, available - 1)].rstrip() + "…"
+            )
+            label = label_prefix + short_title
+            full_help = f"{time_label} · {title}"
+            st.button(
+                label,
+                key=f"chat_history_{session_id}",
+                type="secondary" if session_id == active else "tertiary",
+                width="stretch",
+                wrap=False,
+                help=full_help,
+                on_click=_open_chat_session,
+                args=(session_id,),
+            )
 
 
 def _chat_sidebar(settings):
@@ -337,15 +388,6 @@ def _chat_sidebar(settings):
         os.environ.get("AUTORESEARCH_CHAT_DIR")
         or Path(__file__).resolve().parents[3]
     ).resolve()
-    sessions = opencode_chat.list_sessions(repo_root)
-    session_ids = [item["id"] for item in sessions]
-    titles = {item["id"]: item["title"] for item in sessions}
-    times = {item["id"]: item.get("created") or item.get("updated") for item in sessions}
-    active = st.session_state.get("chat_session_id")
-    if active and active not in session_ids:
-        session_ids.insert(0, active)
-        titles.setdefault(active, active)
-
     models = _models()
     default_model = os.environ.get("AUTORESEARCH_CHAT_MODEL")
     if not default_model or (models and default_model not in models):
@@ -355,6 +397,12 @@ def _chat_sidebar(settings):
             default_model = models[0]
         else:
             default_model = "deepseek/deepseek-flash"
+    active = st.session_state.get("chat_session_id")
+    registry_path = _chat_registry_path(settings)
+    registered = opencode_chat.load_session_registry(registry_path)
+    if active and active not in registered:
+        st.session_state.pop("chat_session_id", None)
+        active = None
 
     with st.sidebar:
         st.markdown("### AutoResearcher")
@@ -384,44 +432,55 @@ def _chat_sidebar(settings):
                     label_visibility="collapsed",
                 )
             st.caption("Chats")
-            if session_ids:
-                with st.container(height=260, border=False, gap="small"):
-                    for session_id in session_ids:
-                        title = str(titles.get(session_id) or session_id)
-                        timestamp = times.get(session_id)
-                        if timestamp:
-                            moment = datetime.fromtimestamp(float(timestamp) / 1000.0)
-                            time_label = moment.strftime("%H:%M")
-                            if moment.date() != datetime.now().date():
-                                time_label = moment.strftime("%m-%d %H:%M")
-                        else:
-                            time_label = "--:--"
-                        label_prefix = f"{time_label}  "
-                        available = 44 - len(label_prefix)
-                        short_title = (
-                            title
-                            if len(title) <= available
-                            else title[: max(1, available - 1)].rstrip() + "…"
-                        )
-                        label = label_prefix + short_title
-                        full_help = f"{time_label} · {title}"
-                        st.button(
-                            label,
-                            key=f"chat_history_{session_id}",
-                            type="secondary" if session_id == active else "tertiary",
-                            width="stretch",
-                            wrap=False,
-                            help=full_help,
-                            on_click=_open_chat_session,
-                            args=(session_id,),
-                        )
-            else:
-                st.caption("No chats yet.")
+            _chat_history_fragment(repo_root, active, registry_path)
             if active:
                 st.caption(
                     f"Session `{active}` · terminal: `cd {repo_root} && opencode -s {active}`"
                 )
     return model
+
+
+@st.fragment(run_every=1.0)
+def _chat_messages_fragment(active):
+    messages = opencode_chat.load_session_messages(active)
+    last = st.session_state.get("chat_last")
+    if last and (last.get("session_id") or None) == (active or None):
+        already_shown = any(
+            message.get("role") == "assistant"
+            and (message.get("text") or "").strip()
+            == (last.get("text") or "").strip()
+            for message in messages
+        )
+        if already_shown:
+            st.session_state.pop("chat_last", None)
+        else:
+            messages = [
+                *messages,
+                {"role": "user", "text": last.get("prompt") or "", "tools": []},
+                {
+                    "role": "assistant",
+                    "text": last.get("text") or "",
+                    "error": last.get("error"),
+                    "reasoning": last.get("reasoning") or "",
+                    "tools": last.get("tools") or [],
+                    "tool_errors": last.get("tool_errors") or [],
+                },
+            ]
+    working = opencode_chat.session_working(messages)
+    if working:
+        st.markdown("⏳ **OpenCode is working…**")
+    if messages:
+        for index, message in enumerate(messages):
+            in_progress = message.get("role") == "assistant" and (
+                message.get("in_progress")
+                or (working and index == len(messages) - 1)
+            )
+            _render_message(message, reasoning_expanded=in_progress)
+    else:
+        st.caption(
+            "Ask about an experiment, run, metric, "
+            "or launch a new tracked experiment."
+        )
 
 
 def _chat_dock(settings, model):
@@ -451,37 +510,8 @@ def _chat_dock(settings, model):
             )
 
         if chat_open:
-            messages = opencode_chat.load_session_messages(active)
-            last = st.session_state.get("chat_last")
-            if last and (last.get("session_id") or None) == (active or None):
-                already_shown = any(
-                    message.get("role") == "assistant"
-                    and (message.get("text") or "").strip()
-                    == (last.get("text") or "").strip()
-                    for message in messages
-                )
-                if not already_shown:
-                    st.session_state.pop("chat_last", None)
-                    messages = [
-                        *messages,
-                        {"role": "user", "text": last.get("prompt") or "", "tools": []},
-                        {
-                            "role": "assistant",
-                            "text": last.get("text") or "",
-                            "error": last.get("error"),
-                            "reasoning": last.get("reasoning") or "",
-                            "tools": last.get("tools") or [],
-                        },
-                    ]
             with st.container(height=240, border=False, key="chat_message_list"):
-                if messages:
-                    for message in messages:
-                        _render_message(message)
-                else:
-                    st.caption(
-                        "Ask about an experiment, run, metric, "
-                        "or launch a new tracked experiment."
-                    )
+                _chat_messages_fragment(active)
 
         live_area = st.container()
         prompt = st.chat_input(
@@ -518,9 +548,12 @@ def _chat_dock(settings, model):
                             tool = part.get("tool") or "tool"
                             title = tool_state.get("title") or ""
                             status = tool_state.get("status") or ""
+                            error = str(tool_state.get("error") or "").strip()
                             label = f"{tool}{': ' + title if title else ''}"
                             if status:
                                 label += f" [{status}]"
+                            if error:
+                                label += f" — {error}"
                             state["tools_summary"].append(label)
                             tools_ph.markdown(
                                 "**Tools**\n\n"
@@ -541,12 +574,13 @@ def _chat_dock(settings, model):
                             model=model,
                             directory=repo_root,
                             env=_chat_env(settings),
+                            timeout=getattr(settings, "chat_timeout_s", 86400.0),
                             on_event=on_event,
                         )
                     if result.get("ok"):
                         status_ph.markdown("✅ **Done**")
                     else:
-                        status_ph.markdown("⚠️ **OpenCode failed**")
+                        status_ph.markdown("⚠️ **OpenCode stopped working**")
                     if result.get("reasoning"):
                         thinking_ph.markdown(
                             "**Thinking**\n\n" + result["reasoning"][-3500:]
@@ -569,6 +603,8 @@ def _chat_dock(settings, model):
                             st.code(result["stderr"])
 
             session_id = result.get("session_id") or active
+            if session_id:
+                opencode_chat.register_session(_chat_registry_path(settings), session_id)
             st.session_state["chat_session_id"] = session_id
             st.session_state["chat_open"] = True
             st.session_state["chat_last"] = {
@@ -576,6 +612,7 @@ def _chat_dock(settings, model):
                 "text": result.get("text") or "",
                 "reasoning": result.get("reasoning") or "",
                 "tools": result.get("tools") or [],
+                "tool_errors": result.get("tool_errors") or [],
                 "error": result.get("error"),
                 "stderr": result.get("stderr"),
                 "session_id": session_id,
@@ -806,6 +843,11 @@ def main():
                     }
                     requestAnimationFrame(() => {
                       box.scrollTop = box.scrollHeight;
+                      box.__arScroll = {
+                        height: box.scrollHeight,
+                        top: box.scrollTop,
+                        clientHeight: box.clientHeight,
+                      };
                     });
                   }
                   if (!dock) return;
@@ -848,6 +890,28 @@ def main():
                   }
                   adjustPagePadding();
                 };
+                if (!window.__arChatAutoScroll) {
+                  window.__arChatAutoScroll = setInterval(() => {
+                    const box = doc.querySelector('.st-key-chat_message_list');
+                    if (!box) return;
+                    const previous = box.__arScroll || {
+                      height: box.scrollHeight,
+                      top: box.scrollTop,
+                      clientHeight: box.clientHeight,
+                    };
+                    const height = box.scrollHeight;
+                    const wasNearBottom =
+                      previous.top + previous.clientHeight >= previous.height - 80;
+                    if (height !== previous.height && wasNearBottom && previous.height > 0) {
+                      box.scrollTop = height;
+                    }
+                    box.__arScroll = {
+                      height,
+                      top: box.scrollTop,
+                      clientHeight: box.clientHeight,
+                    };
+                  }, 500);
+                }
                 window.__arChatResize();
               })();
             `;

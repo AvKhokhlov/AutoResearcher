@@ -278,7 +278,15 @@ parent deltas and group aggregation; metadata mode shows selectable fields such 
 model, quantization and hypothesis. Selecting a node shows its overview, metrics and runs/results
 below the tree. The dark left sidebar holds OpenCode chat history with a new-chat action, model
 selector and session list. A collapsible dark chat dock fixed to the bottom overlays it and holds
-the chat itself: conversation view, chat input and live thinking/tool streaming.
+the chat itself: conversation view, chat input and live thinking/tool streaming. Dashboard chat
+uses a per-message timeout configured by `AUTORESEARCH_CHAT_TIMEOUT_SECONDS` (or
+`AUTORESEARCH_CHAT_TIMEOUT`, with `s`/`m`/`h`/`d` suffixes; default `24h`), so every new prompt gets
+a fresh timeout. Tool and permission failures are surfaced explicitly in the chat with a
+stopped-working status. The chat conversation and history poll the shared OpenCode session store so
+terminal and dashboard sessions update live, with chat history ordered by most recent activity and
+filtered to sessions created from the dashboard (`dashboards/chat_sessions.json`).
+Project `opencode.json` allows external directory access for the AutoResearcher workspace,
+`/home/alexander/kaggle`, and `/tmp`.
 
 The shared JSON state API and named-view MCP tools remain available for programmatic dashboard
 clients; comparison deltas use metric definitions (direction, tolerance, units, percentage points,
