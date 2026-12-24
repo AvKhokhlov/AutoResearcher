@@ -271,13 +271,19 @@ MCP tools:
   save, load and delete named views. Saves refuse duplicate names; loading rotates generation and
   applies content as a fresh live revision.
 
-The UI supports an interactive DAG tree with multi-select, descendant queries, branch
-expand/collapse, reference selection (parent/root/pinned baseline/absolute), missing-parent choice,
-node display presets/custom fields, linked table/radar/heatmap/basic panels, panel add/remove/order,
-and saved views with conflict/reapply handling. Comparison deltas use metric definitions
-(direction, tolerance, units, percentage points, zero-denominator suppression, missing/incomparable
-markers). Radar charts use normalized desirability with configurable bounds and flag incomplete
-polygons and out-of-range values. See `AutoResearcher-dashboard-proposal.md` for the full contract.
+Navigation sits in a compact top bar. The home page shows a Netron-style pan/zoom experiment
+lineage tree with large nodes. Click a node to highlight it, or right-click to switch that node, its
+subtree, or all nodes between metrics and metadata. Metrics mode supports selectable metrics,
+parent deltas and group aggregation; metadata mode shows selectable fields such as status, theme,
+model, quantization and hypothesis. Selecting a node shows its overview, metrics and runs/results
+below the tree. The dark left sidebar holds OpenCode chat history with a new-chat action, model
+selector and session list. A collapsible dark chat dock fixed to the bottom overlays it and holds
+the chat itself: conversation view, chat input and live thinking/tool streaming.
+
+The shared JSON state API and named-view MCP tools remain available for programmatic dashboard
+clients; comparison deltas use metric definitions (direction, tolerance, units, percentage points,
+zero-denominator suppression, missing/incomparable markers). See
+`AutoResearcher-dashboard-proposal.md` for the full state contract.
 
 Independent history adapters are available in `dashboard_adapters.py`:
 `import_tensorboard` / `import_tensorboard_events` preserve scalar and tensor-backed event counts,
@@ -303,8 +309,8 @@ src/autoresearch/
 Legacy flat module imports (`autoresearch.dashboard_state`, `autoresearch.metric_model`,
 `autoresearch.service`, etc.) remain available as compatibility shims. Run
 `.venv/bin/pip install -e '.[dev]'` after pulling the src-layout change so entry points resolve
-against `src/autoresearch`. OpenCode is the chat client for research interaction unless a separate
-chat interface is explicitly added.
+against `src/autoresearch`. OpenCode is the chat client for research interaction; the dashboard
+provides a collapsible bottom chat dock backed by the shared OpenCode session store.
 
 ## Configuration inheritance
 

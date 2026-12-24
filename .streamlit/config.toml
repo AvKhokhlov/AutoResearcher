@@ -1,0 +1,10 @@
+[theme.sidebar]
+backgroundColor = "#171717"
+secondaryBackgroundColor = "#2f2f2f"
+codeBackgroundColor = "#2f2f2f"
+codeTextColor = "#ececec"
+textColor = "#ececec"
+borderColor = "#303030"
+primaryColor = "#10a37f"
+linkColor = "#7dd3c0"
+showWidgetBorder = false

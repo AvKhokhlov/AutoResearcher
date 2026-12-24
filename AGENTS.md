@@ -28,7 +28,9 @@ Source lives under `src/autoresearch/`:
 
 Compatibility shim modules at `src/autoresearch/` keep legacy flat imports working. Reinstall
 editable after layout changes. OpenCode is the chat client for research interaction; the dashboard
-does not embed a separate chat UI.
+also provides a dark left chat-history sidebar and a collapsible bottom chat dock (above the sidebar
+in z-order) with conversation/input and live thinking/tool streaming backed by the shared OpenCode
+session store.
 
 ## Install and run
 
