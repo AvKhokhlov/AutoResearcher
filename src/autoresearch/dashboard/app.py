@@ -751,6 +751,30 @@ def main():
             border: 1px solid #303030;
             border-radius: 8px;
           }}
+          .st-key-chat_dock [data-testid="stCode"],
+          .st-key-chat_dock pre {{
+            background: #1f1f1f !important;
+            border: 1px solid #3a3a3a !important;
+            border-radius: 8px !important;
+          }}
+          .st-key-chat_dock pre code,
+          .st-key-chat_dock [data-testid="stCode"] code {{
+            background: transparent !important;
+            color: #ececec !important;
+          }}
+          .st-key-chat_dock pre,
+          .st-key-chat_dock pre *,
+          .st-key-chat_dock [data-testid="stCode"] * {{
+            color: #ececec !important;
+          }}
+          .st-key-chat_dock [data-testid="stMarkdownContainer"] code,
+          .st-key-chat_dock code:not(pre code) {{
+            background: #2f2f2f !important;
+            color: #ececec !important;
+            border: 1px solid #3a3a3a;
+            border-radius: 5px;
+            padding: 1px 5px;
+          }}
           .st-key-chat_dock {{
             padding-top: 16px;
           }}
