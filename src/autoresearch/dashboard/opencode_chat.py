@@ -56,6 +56,16 @@ def register_session(path, session_id):
     os.replace(tmp, registry_path)
 
 
+def _table_names(con):
+    try:
+        rows = con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    except sqlite3.Error:
+        return set()
+    return {row[0] for row in rows}
+
+
 def list_sessions(directory, limit=40, allowed_ids=None):
     directory = str(Path(directory).expanduser().resolve())
     if allowed_ids is not None and not allowed_ids:
@@ -64,10 +74,17 @@ def list_sessions(directory, limit=40, allowed_ids=None):
     if con is None:
         return []
     try:
+        tables = _table_names(con)
+        if "session_v2" in tables:
+            table = "session_v2"
+        elif "session" in tables:
+            table = "session"
+        else:
+            return []
         rows = con.execute(
-            """
+            f"""
             SELECT id, title, directory, time_created, time_updated
-            FROM session
+            FROM {table}
             WHERE directory = ?
             ORDER BY COALESCE(NULLIF(time_updated, 0), NULLIF(time_created, 0), 0) DESC,
                      time_created DESC, id DESC
@@ -104,46 +121,89 @@ def load_session_messages(session_id):
     if con is None:
         return []
     try:
-        message_rows = con.execute(
-            """
-            SELECT id, data, time_created, time_updated
-            FROM message
-            WHERE session_id = ?
-            ORDER BY time_created, id
-            """,
-            (session_id,),
-        ).fetchall()
-        part_rows = con.execute(
-            """
-            SELECT message_id, data, time_created
-            FROM part
-            WHERE session_id = ?
-            ORDER BY time_created, id
-            """,
-            (session_id,),
-        ).fetchall()
+        tables = _table_names(con)
+        v2 = {"session_message", "session_part"} <= tables
+        if v2:
+            message_rows = con.execute(
+                """
+                SELECT id, type, data, time_created, time_updated
+                FROM session_message
+                WHERE session_id = ? AND type IN ('user', 'assistant')
+                ORDER BY seq, time_created, id
+                """,
+                (session_id,),
+            ).fetchall()
+            part_rows = con.execute(
+                """
+                SELECT message_id, type, data, ordinal
+                FROM session_part
+                WHERE session_id = ?
+                ORDER BY ordinal, time_created
+                """,
+                (session_id,),
+            ).fetchall()
+        else:
+            message_rows = con.execute(
+                """
+                SELECT id, data, time_created, time_updated
+                FROM message
+                WHERE session_id = ?
+                ORDER BY time_created, id
+                """,
+                (session_id,),
+            ).fetchall()
+            part_rows = con.execute(
+                """
+                SELECT message_id, data, time_created
+                FROM part
+                WHERE session_id = ?
+                ORDER BY time_created, id
+                """,
+                (session_id,),
+            ).fetchall()
     except sqlite3.Error:
         return []
     finally:
         con.close()
 
     parts_by_message = {}
-    for message_id, raw, created in part_rows:
+    for row in part_rows:
+        if v2:
+            message_id, part_type, raw, _ordinal = row
+        else:
+            message_id, raw, _created = row
+            part_type = None
         try:
             data = json.loads(raw)
         except (TypeError, json.JSONDecodeError):
             continue
+        if not isinstance(data, dict):
+            continue
+        if part_type and not data.get("type"):
+            data["type"] = part_type
         parts_by_message.setdefault(message_id, []).append(data)
 
     messages = []
-    for message_id, raw, created, updated in message_rows:
+    for row in message_rows:
+        if v2:
+            message_id, message_type, raw, created, updated = row
+            role_hint = message_type
+        else:
+            message_id, raw, created, updated = row
+            role_hint = None
         try:
             info = json.loads(raw)
         except (TypeError, json.JSONDecodeError):
             continue
-        role = info.get("role") or "assistant"
+        if not isinstance(info, dict):
+            continue
+        role = role_hint or info.get("role") or "assistant"
         finish = info.get("finish")
         texts = []
+        if role == "user" and info.get("text"):
+            text = str(info["text"]).strip()
+            if text:
+                texts.append(text)
         reasoning = []
         tools = []
         tool_details = []
@@ -161,7 +221,7 @@ def load_session_messages(session_id):
             elif kind == "tool":
                 state = part.get("state") or {}
                 title = state.get("title") or ""
-                tool = part.get("tool") or "tool"
+                tool = part.get("tool") or part.get("name") or "tool"
                 status = state.get("status") or ""
                 error = str(state.get("error") or "").strip()
                 label = f"{tool}{': ' + title if title else ''}"
@@ -252,7 +312,7 @@ def stream_message(
     if not binary:
         return {"ok": False, "error": "opencode binary not found on PATH", "text": ""}
     directory = str(Path(directory or Path.cwd()).expanduser().resolve())
-    cmd = [binary, "run", "--format", "json", "--thinking", "--dir", directory]
+    cmd = [binary, "run", "--format", "json", "--thinking"]
     if model:
         cmd += ["-m", model]
     if session_id:
